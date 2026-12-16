@@ -46,6 +46,9 @@ command -v docker >/dev/null 2>&1 || die "Docker is missing."
 docker compose version >/dev/null 2>&1 || die "Docker Compose (plugin) is missing."
 [ -f "$SRC/server/requirements.txt" ] && [ -d "$SRC/server/dispatchd" ] || die "Source folder is incomplete: $SRC"
 case "$PORT" in ''|*[!0-9]*) die "--port must be a number." ;; esac
+# Check the address before anything changes: a typo must not break a running instance.
+case "$DOMAIN" in *[!A-Za-z0-9.:-]*|[.:-]*) die "--domain must be a host name such as dispatchd.example.com." ;; esac
+[ -n "$DOMAIN" ] || [ -f "$DIR/.env" ] || die "--domain is missing (first run)."
 
 # 2. Folders and source
 mkdir -p "$DIR/data"

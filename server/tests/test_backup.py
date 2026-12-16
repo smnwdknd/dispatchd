@@ -25,3 +25,5 @@ def test_backup_and_restore_test(tmp_path):
         (tmp_path / "backups" / f"dispatchd-2000010{i}-000000.tar.gz").write_bytes(b"x")
     backup(config, keep=2)
     assert len(list((tmp_path / "backups").glob("*.tar.gz"))) == 2
+    # Neue Instanz ohne Personen: eine leere Sicherung ist in Ordnung
+    assert restore_test(config)["ok"]

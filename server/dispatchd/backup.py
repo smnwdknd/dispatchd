@@ -67,7 +67,8 @@ def restore_test(config: Config) -> dict:
         live_version = live.execute("PRAGMA user_version").fetchone()[0]
     finally:
         live.close()
-    ok = integrity == "ok" and has_key and counts["persons"] > 0 and counts["persons"] <= live_persons \
+    ok = integrity == "ok" and has_key and (counts["persons"] > 0 or live_persons == 0) \
+        and counts["persons"] <= live_persons \
         and version == live_version
     return {"ok": ok, "file": latest.name, "integrity": integrity, "secret_key": has_key, "counts": counts,
             "schema": version, "live_persons": live_persons, "live_schema": live_version,
