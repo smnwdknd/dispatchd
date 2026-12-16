@@ -744,6 +744,7 @@ class Service:
                "Bericht.", name=name),
             tr("Nicht in Berichte gehören Geschäftsgeheimnisse, Zugangsdaten und Namen von Partnern, Kunden oder "
                "Lieferanten."),
+            *([tr("Ebenso nicht: {items}.", items=self.config.confidential)] if self.config.confidential else []),
             tr("Geht es um Dateien für jemand anderen, steht immer der Ablageort dabei (Ordnerpfad{usual}), sonst "
                "findet dessen Claude sie nicht.", usual=usual)]))
         lines.append(tr("Neues Projekt mit mehreren Personen: erst ein Konzept über den Skill projekt-konzept und das "

@@ -11,7 +11,7 @@ Grundregeln:
 - Der Agent räumt nichts auf. Er schreibt erst nach dem Ja des Nutzers, und nur in die Datenbank der neuen Kopie.
 - Nichts aus der Inventur geht an den {{BRAND_NAME}}-Server, in eine Nachricht oder an andere Personen.
 - Nie Sessions verschieben, archivieren oder umbenennen.
-- macOS und Windows. Auf Windows heißt der Python-Befehl `python` statt `python3`.
+- macOS und Windows. Auf Windows heißt der Python-Befehl `python` statt `python3`. Geht `python` nicht, aber `py -3`: überall `py -3` nehmen.
 - Schlägt ein Schritt fehl: den Nutzer fragen, ob ein Fehlerbericht an die Admins darf. Bei Ja das Tool `diagnose` von {{BRAND_NAME}} aufrufen (Betriebssystem, App-Version, Schritt, Fehlermeldung, Inhalt von `~/.dispatchd/finder-diagnose.jsonl`). Nie Zugangsdaten oder Gesprächsinhalte mitschicken.
 
 ## Dateien (im Ordner dieses Skills)
@@ -27,9 +27,13 @@ Pfad: `${CLAUDE_PLUGIN_ROOT}/skills/leitstand-einrichten/`. Ist die Variable lee
 
 ## 1 Annahmen prüfen
 
+**Zuerst den Ort der Session prüfen, vor allem anderen.** Die Einrichtung geht nur in einer lokalen Session im Code-Tab der Claude-App. Im Terminal (auch mit Remote Control) und in der Cloud fehlen die Werkzeuge. Prüfe, ob `list_sections` und `list_sessions` vorhanden sind. Sind sie nur als nachladbar gelistet, lade sie mit `ToolSearch`. Fehlt eines: sofort abbrechen, nichts anlegen, keinen Ersatzweg suchen, keine Diagnose anbieten. Gib dem Nutzer nur diesen Text:
+
+> Die Einrichtung geht nur in der Claude-App, nicht im Terminal und nicht in der Cloud. Öffne die Claude-App, geh auf den Tab „Code“, starte dort eine neue Session auf diesem Rechner und schreib: „Leitstand einrichten“.
+
 Eine Zeile an den Nutzer: `hostname`, Betriebssystem mit Version, Claude-App läuft, Code-Tab offen. Ohne App-Fenster geht `list_sections` nicht.
 
-Windows: `python --version` prüfen. Fehlt Python oder öffnet sich der Microsoft Store: dem Nutzer `winget install -e --id Python.Python.3.12` geben, danach ein neues Terminal öffnen.
+Windows: `python --version` prüfen, sonst `py -3 --version`. Gehen beide nicht oder öffnet sich der Microsoft Store: dem Nutzer `winget install -e --id Python.Python.3.12` geben, danach ein neues Terminal öffnen.
 
 Dann `status` mit `scope: "leitstand"` aufrufen. Lehnt {{BRAND_NAME}} ab: abbrechen, die Einrichtung ist nicht freigeschaltet.
 

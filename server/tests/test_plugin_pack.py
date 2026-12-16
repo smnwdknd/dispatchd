@@ -47,3 +47,10 @@ def test_english_package_has_english_skills_and_no_german(tmp_path):
     assert [n for n, t in files.items() if re.search(r"[äöüßÄÖÜ„]", t)] == []
     assert "new project with Anni" in files["skills/projekt-konzept/SKILL.md"]
     assert files[".mcp.json"] and files["hooks/hooks.json"]  # shared files stay
+
+
+def test_confidential_terms_reach_the_skills(tmp_path):
+    env = {"DISPATCHD_BASE_URL": "https://example.org", "DISPATCHD_DATA": str(tmp_path)}
+    read = lambda cfg: zipfile.ZipFile(io.BytesIO(plugin_pack.build(cfg)[0])).read("skills/team-report/SKILL.md").decode()
+    assert "Trade secrets, Rezepte, passwords" in read(Config.from_env({**env, "DISPATCHD_CONFIDENTIAL": "Rezepte"}))
+    assert "Trade secrets, passwords" in read(Config.from_env(env))

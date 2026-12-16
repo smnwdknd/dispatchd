@@ -14,10 +14,11 @@
 #   --demo            instead of --repo: local demo repository with sample projects
 #   --caddy           add the site to an existing Caddy (systemd) and reload it
 #   --admin KZ:NAME   create the first person with admin rights and print a one-time link
+#   --confidential TEXT what must never appear in reports, besides secrets and names (hint to Claude)
 #   --files-hint TEXT where the team stores files (appears in hints to Claude)
 set -eu
 
-DIR=/srv/dispatchd; PORT=8801; BRAND=""; DOMAIN=""; REPO=""; DEMO=0; CADDY=0; ADMIN=""; FILES=""; LANGOPT=""
+DIR=/srv/dispatchd; PORT=8801; BRAND=""; DOMAIN=""; REPO=""; DEMO=0; CADDY=0; ADMIN=""; FILES=""; CONF=""; LANGOPT=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --domain) DOMAIN=$2; shift 2 ;;
@@ -29,6 +30,7 @@ while [ $# -gt 0 ]; do
     --demo) DEMO=1; shift ;;
     --caddy) CADDY=1; shift ;;
     --admin) ADMIN=$2; shift 2 ;;
+    --confidential) CONF=$2; shift 2 ;;
     --files-hint) FILES=$2; shift 2 ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
@@ -77,6 +79,7 @@ getenv() { sed -n "s/^$1=//p" "$ENV" | tail -1; }
 [ -n "$(getenv DISPATCHD_BASE_URL)" ] || die "--domain is missing (first run)."
 DOMAIN=$(getenv DISPATCHD_BASE_URL | sed 's#^https://##')
 [ -n "$BRAND" ] && setenv DISPATCHD_BRAND_NAME "$BRAND"
+[ -n "$CONF" ] && setenv DISPATCHD_CONFIDENTIAL "$CONF"
 [ -n "$FILES" ] && setenv DISPATCHD_FILES_HINT "$FILES"
 # Language: --lang always wins. A first install defaults to en. An existing .env without the line stays German.
 if [ -n "$LANGOPT" ]; then

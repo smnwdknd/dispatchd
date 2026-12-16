@@ -34,7 +34,7 @@ Do not report after every message. Nothing worth keeping happened: call `report`
 Whenever you tell a colleague about files (new, changed, or needed for a task), always give the storage location as a folder path: in `where` of a mention, in `location` of `tell`. The colleague's Claude cannot find files without it. You do not know the location: ask the user. A message about files without a location is rejected.
 
 ## Never put into a report
-Trade secrets, passwords or tokens, names of partners, customers or suppliers, private matters. Describe instead: "the customer of project X", "the paste supplier". A rejected report names the rule. Rewrite it without the content and send it again.
+Trade secrets{{CONFIDENTIAL}}, passwords or tokens, names of partners, customers or suppliers, private matters. Describe instead: "the customer of project X", "the paste supplier". A rejected report names the rule. Rewrite it without the content and send it again.
 
 ## Proposals and messages for the user
 The greeting and later hook messages list proposals from colleagues. Show each to the user and ask whether to accept. Call `respond` only after the user answered. Never start the work of a proposal unasked.

@@ -29,7 +29,8 @@ def build(config: Config) -> tuple[bytes, str]:
     # Der Name ist in CLI und Desktop-App gleich. Der claude.ai-Connector heißt in der CLI
     # "claude.ai <Name>", in der Desktop-App aber anders, und taugt deshalb nicht als Ziel.
     values = {"{{PLUGIN_NAME}}": NAME, "{{BRAND_NAME}}": config.brand_name,
-              "{{BASE_URL}}": config.base_url, "{{VERSION}}": __version__}
+              "{{BASE_URL}}": config.base_url, "{{VERSION}}": __version__,
+              "{{CONFIDENTIAL}}": f", {config.confidential}" if config.confidential else ""}
     english = config.lang == "en"
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:

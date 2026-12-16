@@ -75,7 +75,8 @@ def register(mcp: MCPServer, service: Service, current_person) -> None:
         "must accept. stand: one sentence on the current state. goal: the project's new goal, only together with a decision "
         "that says what changed and why. new_project_title: creates a project of the user alone; ai_act then says "
         "who sees the results (intern, kunde, oeffentlich, offen). Nothing worth keeping: nothing=true. Never "
-        "include trade secrets, credentials, or names of partners, customers or suppliers."))
+        "include trade secrets, credentials, or names of partners, customers or suppliers.")
+        + (f" Also never include: {service.config.confidential}." if service.config.confidential else ""))
     async def report(ctx: Context, session_id: str = "", project: str = "", done: list[str] | None = None,
                      opened: list[str] | None = None, decisions: list[str] | None = None,
                      mentions: list[Mention] | None = None, stand: str = "", nothing: bool = False,

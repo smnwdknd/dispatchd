@@ -26,6 +26,7 @@ class Config:
     trust_proxy: bool = False
     tz: str = "Europe/Berlin"
     guard_params: bool = False
+    confidential: str = ""  # was außerdem nie in Berichte darf, z. B. "Preise, Verträge"; geht als Hinweis an Claude
     files_hint: str = ""  # wo das Team Dateien ablegt, z. B. "Netzlaufwerk, Ordner Projekte/<Kürzel>/<Projekt>/"
 
     @property
@@ -98,5 +99,6 @@ class Config:
             trust_proxy=env.get("DISPATCHD_TRUST_PROXY", "").lower() in _TRUE,
             tz=env.get("DISPATCHD_TZ", "Europe/Berlin"),
             guard_params=env.get("DISPATCHD_GUARD_PARAMS", "").lower() in _TRUE,
+            confidential=env.get("DISPATCHD_CONFIDENTIAL", "").strip(),
             files_hint=env.get("DISPATCHD_FILES_HINT", "").strip(),
         )
