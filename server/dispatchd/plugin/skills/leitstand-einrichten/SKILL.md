@@ -1,11 +1,11 @@
 ---
 name: leitstand-einrichten
-description: Richtet die lokale Übersicht von {{BRAND_NAME}} in der Claude-App ein (früher „Leitstand“) (eigene Kopie der Seite, eigene Datenbank). Nur nutzen, wenn die Begrüßung von {{BRAND_NAME}} den Leitstand als freigeschaltet nennt und der Nutzer die Einrichtung will ("Leitstand einrichten", "richte mir den Leitstand ein"). Nie ungefragt starten.
+description: Richtet die lokale Übersicht von {{BRAND_NAME}} in der Claude-App ein (früher „Leitstand“) (eigene Kopie der Seite, eigene Datenbank). Nur nutzen, wenn die Begrüßung von {{BRAND_NAME}} den Leitstand als freigeschaltet nennt und der Nutzer die Einrichtung will ("Leitstand einrichten", "richte mir den Leitstand ein"). Nie ungefragt starten. Auch bei „Team-Projekte im Leitstand anmelden“ oder „neu anmelden“: dann nur Abschnitt 7, Punkt 4.
 ---
 
 # {{BRAND_NAME}}-Übersicht einrichten
 
-Der Leitstand ist eine eigene Seite des Nutzers in der Claude-App. Er zeigt seine Produkte (je Sektion der Seitenleiste eine Kachel), den Live-Status seiner Sessions und die Lage seiner Projekte. Die Seite gehört dem Nutzer, ist privat und hat eine eigene Datenbank.
+Der Leitstand ist eine eigene Seite des Nutzers in der Claude-App. Er zeigt seine Produkte (je Sektion der Seitenleiste eine Kachel), den Live-Status seiner Sessions, die Lage seiner Projekte und die gemeinsamen Team-Projekte mit Kollegen (Ziel, Stand, Aufgaben, Chat; Daten vom {{BRAND_NAME}}-Server über den Helfer). Die Seite gehört dem Nutzer, ist privat und hat eine eigene Datenbank.
 
 Grundregeln:
 - Der Agent räumt nichts auf. Er schreibt erst nach dem Ja des Nutzers, und nur in die Datenbank der neuen Kopie.
@@ -76,7 +76,7 @@ Danach getrennt fragen, jede Frage einzeln. Der Nutzer darf alles selbst anschal
 ## 5 Kopie anlegen
 
 1. `publish_files` ohne `slug`, Titel „Leitstand“, Icon `chart`, Datei `<Skill-Ordner>/leitstand-vorlage.html` als `index.html`. Aus dem Konto des Nutzers.
-2. `declare_capabilities`: `db`, `desktop`, `user`, und `mcp` mit `host:finder` (`session_oeffnen`, `sessions_live`) nur bei Ja zu Frage 2.
+2. `declare_capabilities`: `db`, `desktop`, `user`, und `mcp` mit `host:finder` (`session_oeffnen`, `sessions_live`, `team`, `team_projekt`, `team_aktion`) nur bei Ja zu Frage 2.
 3. Die Kopie ist privat. Teilen nur auf Wunsch des Nutzers, und nur er selbst teilt.
 
 ## 6 Datenbank füllen
@@ -101,11 +101,12 @@ Ob die App Plugin-Server für Seiten als `host:` anbietet, ist ungeprüft. Desha
 1. Probe: `python3 <Skill-Ordner>/finder_eintragen.py --probe`. Meldet sie einen anderen Eintrag `finder`: abbrechen, nichts ändern, dem Nutzer den Befund nennen.
 2. Dem Nutzer diese Schritte geben: App ganz beenden (macOS: ⌘Q oder Dock; Windows: Symbol im Infobereich → Beenden), im Terminal `python3 <Skill-Ordner>/finder_eintragen.py` ausführen (Windows: `python`), App neu starten.
 3. Das Skript sichert die Config vorher (`*.bak-<Zeit>`), kopiert den Helfer nach `~/.dispatchd/` und führt den Selbsttest aus.
+4. Team-Projekte anmelden, auch später auf Wunsch: Der Nutzer startet `python3 <Skill-Ordner>/team_anmelden.py {{BASE_URL}}` (Windows: `python`). Der Browser öffnet die Anmeldeseite, der Nutzer bestätigt dort selbst. Der Zugang hat nur die Rechte dieser Person. Meldet die Seite eine abgelaufene Anmeldung: derselbe Befehl mit `--neu`. Ohne diesen Schritt zeigt „Team-Projekte“ nur einen Hinweis.
 
 ## 8 Gate
 
 - Seite der Kopie öffnen: Kacheln = angehakte Produkte in derselben Reihenfolge, keine Konsolenfehler.
-- Navigation zeigt nur Products, Lage, Sessions.
+- Navigation zeigt nur Products, Team-Projekte, Lage, Sessions.
 - Bei Helfer: Fußzeile zeigt „Live“.
 
 ## Grenzen

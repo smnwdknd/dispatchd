@@ -4,6 +4,7 @@
 Tool session_oeffnen(id) öffnet eine Claude-Code-Session in der Desktop-App.
 Tool session_starten(auftrag) öffnet eine neue Claude-Code-Session als Entwurf mit vorausgefülltem Auftrag (gesendet wird erst per Klick in der App).
 Tool verwaltung(action, …) ruft das Dispatchd-Werkzeug admin mit dem Zugang ~/.dispatchd/verwaltung.json auf (nur Admins mit eingerichtetem Zugang).
+Tools team, team_projekt, team_aktion lesen und bedienen die Team-Projekte auf dem Dispatchd-Server (gleicher Zugang wie verwaltung).
 Tool sessions_live() liest den Status der Sessions aus dem Speicher der Desktop-App (nur lesend, keine Transkript-Texte).
 Ändert nichts am Dateisystem. macOS und Windows. Nur Standardbibliothek. Logs auf stderr, Protokoll auf stdout.
 Start: python3 finder_relay.py            (MCP-Server)
@@ -15,7 +16,7 @@ import os
 import subprocess
 import sys
 
-VERSION = "13-dispatchd"
+VERSION = "14-dispatchd"
 # Fern-Session (Remote Control eines anderen Rechners): die App öffnet sie über dieselbe Route.
 FERN_ID = re.compile(r"session_[A-Za-z0-9]{10,64}")
 SESSION_ID = re.compile(r"local_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -298,6 +299,70 @@ def verwaltung(args):
     return json.loads(text), False
 
 
+def _server_werkzeug(name, argumente):
+    """Ruft ein Dispatchd-Werkzeug mit dem Zugang dieses Rechners auf. Rückgabe (Objekt, ist_fehler)."""
+    import urllib.error
+    if not os.path.exists(VERWALTUNG):
+        return {"ok": False, "error": "Dieser Rechner ist noch nicht für die Team-Projekte angemeldet. Sag Claude: „Team-Projekte im Leitstand anmelden“."}, True
+    try:
+        z = _zugang()
+        sid, _ = _rpc(z, None, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                               "clientInfo": {"name": "finder-verwaltung", "version": VERSION}}, 1)
+        _rpc(z, sid, "notifications/initialized", {}, None)
+        _, r = _rpc(z, sid, "tools/call", {"name": name, "arguments": argumente}, 2)
+    except urllib.error.HTTPError as e:
+        return {"ok": False, "error": "Anmeldung abgelaufen oder widerrufen. Sag Claude: „Team-Projekte im Leitstand neu anmelden“." if e.code in (400, 401) else f"Server antwortet {e.code}."}, True
+    except (OSError, ValueError, KeyError) as e:
+        return {"ok": False, "error": f"Server nicht erreichbar: {e}"[:200]}, True
+    res = r.get("result") or {}
+    text = "".join(c.get("text", "") for c in res.get("content") or [])
+    if "error" in r or res.get("isError"):
+        return {"ok": False, "error": (text or str(r.get("error"))).removeprefix(f"Error executing tool {name}: ")[:300]}, True
+    return json.loads(text), False
+
+
+def _team_auswahl(d):
+    """Nur Projekte mit mehreren Mitgliedern; eigene Projekte anderer Personen bleiben draußen."""
+    felder = ("key", "title", "status", "members", "goal", "stand", "open_n", "done_n", "changed", "open", "decision", "chat")
+    ich = (d.get("me") or {}).get("kz")
+    return {"ok": True, "web": d.get("web"), "ich": ich, "veraltet": bool(d.get("stale")),
+            "leute": [{"kz": p["kz"], "name": p["name"], "aktiv": bool(p.get("working_now"))} for p in d.get("people") or []],
+            "entwuerfe": [{**{k: e.get(k) for k in ("id", "key", "title", "owner", "author", "goal", "scope", "phases", "reviews", "ok")}, "fehlt": e.get("missing") or []}
+                          for e in (d.get("for_me") or {}).get("drafts") or [] if e.get("status") == "draft"],
+            "vorschlaege": (d.get("for_me") or {}).get("proposals") or [], "meine": (d.get("for_me") or {}).get("tasks") or [],
+            "projekte": [{k: p.get(k) for k in felder} for p in d.get("projects") or [] if p.get("kind") == "team" and not p.get("hidden")]}
+
+
+def team(args):
+    d, fehler = _server_werkzeug("dashboard", {})
+    return (d, True) if fehler else (_team_auswahl(d), False)
+
+
+TEAM_KEY = re.compile(r"[A-Za-z][A-Za-z-]{0,30}/[A-Za-z0-9][A-Za-z0-9._-]{0,80}")
+TEAM_AKTIONEN = {"done", "reopen", "start", "stop", "assign_me", "unassign", "due", "prompt", "hand_over", "task", "decision", "say",
+                 "accept", "decline", "draft_ok", "draft_comment", "draft_release"}
+OHNE_PROJEKT = {"accept", "decline", "draft_ok", "draft_comment", "draft_release"}
+
+
+def team_projekt(args):
+    key = args.get("key")
+    if not isinstance(key, str) or not TEAM_KEY.fullmatch(key):
+        return {"ok": False, "error": "Ungültiger Projekt-Schlüssel"}, True
+    return _server_werkzeug("board", {"action": "read", "project": key})
+
+
+def team_aktion(args):
+    a, key = args.get("aktion"), args.get("key") or ""
+    if a not in TEAM_AKTIONEN:
+        return {"ok": False, "error": "Unbekannte Aktion"}, True
+    if not isinstance(key, str) or (key and not TEAM_KEY.fullmatch(key)) or (not key and a not in OHNE_PROJEKT):
+        return {"ok": False, "error": "Ungültiger Projekt-Schlüssel"}, True
+    rest = {k: args.get(k) or "" for k in ("ref", "text", "to", "due", "where")}
+    if not all(isinstance(v, str) and len(v) <= 2000 for v in rest.values()):
+        return {"ok": False, "error": "Ungültige Angabe"}, True
+    return _server_werkzeug("board", {"action": a, "project": key, **rest})
+
+
 TOOLS = {
     "session_oeffnen": {
         "fn": session_oeffnen,
@@ -327,6 +392,36 @@ TOOLS = {
             "inputSchema": {"type": "object", "properties": {"action": {"type": "string", "enum": ["overview", "add", "invite", "active", "diagnose"]}, "kz": {"type": "string"}, "name": {"type": "string"}, "active": {"type": "boolean"}}},
             "outputSchema": {"type": "object", "properties": {"ok": {"type": "boolean"}, "error": {"type": "string"}, "people": {"type": "array"}, "link": {"type": "string"}}, "required": ["ok"]},
             "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
+        },
+    },
+    "team_projekt": {
+        "fn": team_projekt,
+        "def": {
+            "name": "team_projekt",
+            "description": "Liest für den Leitstand ein Team-Projekt vom Dispatchd-Server: alle Aufgaben, Vorschläge, Entscheidungen, Projekt-Chat. Nur lesend.",
+            "inputSchema": {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]},
+            "outputSchema": {"type": "object", "properties": {"ok": {"type": "boolean"}, "project": {"type": "object"}, "error": {"type": "string"}}, "required": ["ok"]},
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+        },
+    },
+    "team_aktion": {
+        "fn": team_aktion,
+        "def": {
+            "name": "team_aktion",
+            "description": "Führt einen Klick auf der Team-Seite des Leitstands aus (Aufgabe, Zuschieben, Chat, Vorschlag, Entwurf). Erreicht sofort Kollegen. Nur für die Seite, nie aus einem Gespräch aufrufen.",
+            "inputSchema": {"type": "object", "properties": {"aktion": {"type": "string", "enum": sorted(TEAM_AKTIONEN)}, **{k: {"type": "string"} for k in ("key", "ref", "text", "to", "due", "where")}}, "required": ["aktion"]},
+            "outputSchema": {"type": "object", "properties": {"ok": {"type": "boolean"}, "message": {"type": "string"}, "prompt": {"type": "string"}, "error": {"type": "string"}}, "required": ["ok"]},
+            "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
+        },
+    },
+    "team": {
+        "fn": team,
+        "def": {
+            "name": "team",
+            "description": "Liest für den Leitstand die Team-Projekte vom Dispatchd-Server: Ziel, Stand, Mitglieder, offene Aufgaben, letzte Entscheidung. Nur lesend.",
+            "inputSchema": {"type": "object", "properties": {}},
+            "outputSchema": {"type": "object", "properties": {"ok": {"type": "boolean"}, "projekte": {"type": "array"}, "leute": {"type": "array"}, "entwuerfe": {"type": "array"}, "error": {"type": "string"}}, "required": ["ok"]},
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         },
     },
     "sessions_live": {
@@ -435,8 +530,10 @@ def selbsttest():
     pruefe("Handshake: 3 Antworten", len(a) == 3)
     pruefe("initialize", a[1]["result"]["serverInfo"]["name"] == "finder")
     t = a[2]["result"]["tools"]
-    pruefe("tools/list: vier Tools, nur verwaltung schreibt", sorted(x["name"] for x in t) == ["session_oeffnen", "session_starten", "sessions_live", "verwaltung"] and all(x["annotations"]["readOnlyHint"] is (x["name"] != "verwaltung") for x in t))
+    pruefe("tools/list: sieben Tools, nur verwaltung und team_aktion schreiben", sorted(x["name"] for x in t) == ["session_oeffnen", "session_starten", "sessions_live", "team", "team_aktion", "team_projekt", "verwaltung"] and all(x["annotations"]["readOnlyHint"] is (x["name"] not in ("verwaltung", "team_aktion")) for x in t))
     pruefe("verwaltung: falsche action → Fehler ohne Netz", verwaltung({"action": "drop"}) == ({"ok": False, "error": "action: overview, add, invite, active oder diagnose"}, True))
+    pruefe("team_projekt: falscher Schlüssel → Fehler ohne Netz", team_projekt({"key": "../x"})[1] is True)
+    pruefe("team_aktion: unbekannte Aktion → Fehler ohne Netz", team_aktion({"aktion": "drop", "key": "a/b"})[1] is True)
     r, err = sessions_live({})
     pruefe("sessions_live liefert Liste", r["ok"] and not err and isinstance(r["list"], list))
     pruefe("sessions_live: nur erlaubte Felder und Status", all({"id", "t", "s", "e", "rt", "o", "la", "lu", "of"} <= set(x) <= {"id", "t", "s", "e", "rt", "rc", "o", "la", "lu", "of"} and x["s"] in ("run", "wait", "idle") for x in r["list"]))
