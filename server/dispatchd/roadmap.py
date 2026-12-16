@@ -1,15 +1,17 @@
 """Roadmap.md lesen und gezielt ändern (reine Textfunktionen, kein I/O)."""
 import hashlib
 import re
+from bisect import bisect_right
 import secrets
 import string
 
 from dispatchd.i18n import lang, tr
 
 DATE = r"\d{4}-\d{2}-\d{2}"
-TASK = re.compile(r"^(\s*)- \[( |x|X)\] (.*?)(?: \^(t-[a-z0-9]{5}))?\s*$")
-DECISION = re.compile(rf"^\s*- ({DATE}):\s*(.+?)\s*$")
-META_TAIL = re.compile(r"^(.*?)\s*\(([^()]*)\)$")
+# Alle drei Muster laufen in linearer Zeit, auch bei sehr langen Leerzeichen-Folgen (Test: test_long_whitespace_is_fast).
+TASK = re.compile(r"^(\s*)- \[( |x|X)\] ((?:[^\s]|\s++(?=\S))*?)(?:\s* \^(t-[a-z0-9]{5}))?\s*$")
+DECISION = re.compile(rf"^\s*- ({DATE}):\s*+(.*\S)\s*$")
+META_TAIL = re.compile(r"^(.*)\(([^()]*)\)$")
 DISPATCHD_MARK = "<!-- dispatchd -->"
 SECTIONS = {"stand": "Stand", "offen": "Offen", "entscheidungen": "Entscheidungen"}  # i18n: ok
 # English instances also read and write English roadmaps. Inside the program the German names stay the keys.
@@ -71,7 +73,7 @@ def _split_meta(text: str):
         else:
             return text, out
     out.update(found)
-    return m.group(1), out
+    return m.group(1).rstrip(), out
 
 
 def _sections(lines: list[str]) -> dict[str, tuple[int, int]]:
@@ -82,7 +84,8 @@ def _sections(lines: list[str]) -> dict[str, tuple[int, int]]:
     for i, name in heads:
         if name in out:
             continue
-        nxt = next((e for e in ends if e > i), len(lines))
+        k = bisect_right(ends, i)
+        nxt = ends[k] if k < len(ends) else len(lines)
         out[name] = (i, nxt)
     for name in list(out):  # „Stand — was passiert ist“ zählt als „stand“; ein exakter Name gewinnt
         out.setdefault(re.split(r"[\s—–:(,-]+", name)[0], out[name])

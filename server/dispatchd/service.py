@@ -1573,7 +1573,7 @@ class Service:
             return {}
         if getattr(self, "_gp", (None,))[0] != mt:
             m = {}
-            for row in f.read_text(encoding="utf-8").splitlines():
+            for row in f.read_text(encoding="utf-8", errors="replace").splitlines():
                 c = [x.strip() for x in row.split("|")]
                 if len(c) > 5 and re.fullmatch(r"[A-Z]{2,3}", c[2]):
                     for h in re.findall(r"([A-Za-z0-9][A-Za-z0-9-]*)(?:\s*\([^)]*\))?", c[4]):

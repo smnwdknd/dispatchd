@@ -36,6 +36,7 @@ class Repo:
         self.remote = remote
         self.branch = branch
         self.before_push = None  # Test-Haken: callable(attempt), läuft vor jedem Push
+        self._links_gone = False  # Links aus einem älteren Klon einmal je Start entfernen
         self._orig = None  # (HEAD, Herkunft) – einmal je Stand gerechnet
 
     @property
@@ -45,8 +46,9 @@ class Repo:
     def git(self, *args: str, cwd: Path | None = None, timeout: int = 30, check: bool = True) -> str:
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"}
         try:
-            r = subprocess.run(["git", *args], cwd=cwd or self.path, env=env, capture_output=True,
-                               text=True, encoding="utf-8", timeout=timeout)
+            # core.symlinks=false: Links aus dem Repo werden einfache Dateien, der Server folgt ihnen nie
+            r = subprocess.run(["git", "-c", "core.symlinks=false", *args], cwd=cwd or self.path, env=env, capture_output=True,
+                               text=True, encoding="utf-8", errors="replace", timeout=timeout)
         except subprocess.TimeoutExpired:
             raise GitError(f"git {args[0]}: timeout") from None
         if check and r.returncode != 0:
@@ -66,6 +68,14 @@ class Repo:
 
     def sync(self) -> None:
         self.git("fetch", "--quiet", "origin", self.branch, timeout=60)
+        if not self._links_gone:
+            for d, dirs, files in os.walk(self.path):
+                if ".git" in dirs:
+                    dirs.remove(".git")
+                for n in dirs + files:
+                    if os.path.islink(os.path.join(d, n)):
+                        os.unlink(os.path.join(d, n))
+            self._links_gone = True
         self.git("checkout", "--quiet", "-B", self.branch, self.ref)
         self.git("reset", "--quiet", "--hard", self.ref)
         self.git("clean", "-fdq")
@@ -87,7 +97,7 @@ class Repo:
             if not m:
                 continue
             folder, slug = m.groups()
-            text = f.read_text(encoding="utf-8")
+            text = f.read_text(encoding="utf-8", errors="replace")  # ein falsches Byte darf nicht alle Projekte sperren
             d = roadmap.parse(text)
             d.update(key=f"{folder}/{slug}", folder=folder, slug=slug, path=rel, changed=changed.get(rel),
                      hints=sorted(roadmap.path_hints(text)))
@@ -116,6 +126,7 @@ class Repo:
                 return
             n = len(events)
             gone = {re.sub(r"\s+", " ", l).strip() for l in st["minus"]}
+            heads = {o.group(1)[:30] for x in st["minus"] if (o := TASK_OPEN.match(x))}
             for l in st["plus"]:
                 if re.sub(r"\s+", " ", l).strip() in gone:
                     continue
@@ -123,7 +134,7 @@ class Repo:
                     add("done", m.group(1))
                 elif (m := TASK_OPEN.match(l)):
                     # reine Textänderung eines bestehenden Punkts ist nicht neu
-                    if any((o := TASK_OPEN.match(x)) and o.group(1)[:30] == m.group(1)[:30] for x in st["minus"]):
+                    if m.group(1)[:30] in heads:
                         continue
                     add("new", m.group(1))
                 elif (m := DECISION.match(l)):
@@ -245,7 +256,10 @@ class Repo:
             if self._seen(event_id):
                 return {"ok": True, "duplicate": True, "_skip": True}
             f = self.path / rel
-            old = f.read_bytes().decode("utf-8")
+            try:
+                old = f.read_bytes().decode("utf-8")
+            except UnicodeDecodeError:  # nie ersetzen und zurückschreiben: das würde fremden Text verändern
+                return {"ok": False, "error": "bad_encoding", "_skip": True}
             new, results = roadmap.apply(old, ops, today)
             if not any(r["ok"] for r in results):
                 return {"ok": False, "error": "ops_failed", "results": results, "_skip": True}
@@ -274,7 +288,7 @@ class Repo:
                 return {"ok": False, "error": "exists", "_skip": True}
             tpl = self.path / "projekte" / "_vorlage" / "roadmap.md"
             if tpl.is_file():
-                text = tpl.read_text(encoding="utf-8")
+                text = tpl.read_text(encoding="utf-8", errors="replace")
                 text = text.replace("<Name>", title).replace("JJJJ-MM-TT", today).replace("YYYY-MM-DD", today)
                 text = re.sub(r"^(mitglieder|members):.*$", rf"\1: [{kz}]", text, count=1, flags=re.M)
                 if ai_act:  # aus den Startfragen; Werte prüft service._ai_act
@@ -305,7 +319,7 @@ class Repo:
             if self._seen(event_id):
                 return {"ok": True, "duplicate": True, "_skip": True}
             target = self.path / rel
-            old = target.read_text(encoding="utf-8") if target.exists() else ""
+            old = target.read_text(encoding="utf-8", errors="replace") if target.exists() else ""
             if old and not roadmap.is_blank(old):
                 return {"ok": False, "error": "not_blank", "_skip": True}
             text, steps = render(old)

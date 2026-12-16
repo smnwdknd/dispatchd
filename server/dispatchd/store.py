@@ -487,6 +487,14 @@ class Store:
 
     def save_client(self, client_id: str, info: str) -> None:
         with self.tx() as db:
+            # nie benutzte Anwendungen nach 30 Tagen entfernen, sonst wächst die Tabelle ohne Grenze
+            db.execute(
+                "DELETE FROM oauth_clients WHERE created < ? "
+                "AND client_id NOT IN (SELECT client_id FROM oauth_tx) "
+                "AND client_id NOT IN (SELECT client_id FROM oauth_codes) "
+                "AND client_id NOT IN (SELECT client_id FROM oauth_tokens)",
+                (iso(utcnow() - timedelta(days=30)),),
+            )
             db.execute(
                 "INSERT INTO oauth_clients (client_id, info, created) VALUES (?, ?, ?)",
                 (client_id, info, iso(utcnow())),

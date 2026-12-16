@@ -55,6 +55,9 @@ LINK_CODE_TRIES_PER_IP = 10  # per 10 minutes
 LINK_CODE_TRIES_GLOBAL = 200  # per 10 minutes, all addresses together
 FORM_PATHS = ("/join/", "/link", "/consent", "/logout")
 MAX_FORM_BYTES = 16 * 1024
+MAX_CLIENT_INFO = 4096  # Zeichen je registrierter Anwendung; Claude braucht unter 1000
+MAX_AUTH_PARAMS = 8192
+REGISTER_GLOBAL = 200  # neue Anwendungen je Stunde, alle Adressen zusammen
 
 
 # -- token models carrying person and device ------------------------------
@@ -116,14 +119,22 @@ class OAuthProvider:
         if not uris or not all(redirect_uri_allowed(u) for u in uris):
             self.store.audit("anon", "client.register", None, "rejected:redirect_uri")
             raise RegistrationError("invalid_redirect_uri", "redirect_uris must be https or http on loopback")
-        self.store.save_client(client_info.client_id, client_info.model_dump_json())
+        info = client_info.model_dump_json()
+        if len(info) > MAX_CLIENT_INFO:  # offen für jeden: nie große Daten dauerhaft speichern
+            raise RegistrationError("invalid_client_metadata", "client metadata is too large")
+        if not self.store.hit("register:*", REGISTER_GLOBAL, 3600):
+            raise RegistrationError("invalid_client_metadata", "too many registrations, try again later")
+        self.store.save_client(client_info.client_id, info)
         self.store.audit("anon", "client.register", client_info.client_id, "ok")
 
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
         if params.resource and params.resource.rstrip("/") not in (
                 self.config.mcp_url, self.config.agent_url, self.config.team_url, self.config.base_url):
             raise AuthorizeError("invalid_target", "unknown resource")
-        tx = self.store.create_auth_tx(client.client_id, params.model_dump(mode="json"))
+        data = params.model_dump(mode="json")
+        if len(json.dumps(data)) > MAX_AUTH_PARAMS:
+            raise AuthorizeError("invalid_request", "request is too large")
+        tx = self.store.create_auth_tx(client.client_id, data)
         return f"{self.config.base_url}/consent?tx={quote(tx)}"
 
     async def load_authorization_code(self, client: OAuthClientInformationFull, code: str) -> DispatchdAuthCode | None:
