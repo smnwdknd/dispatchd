@@ -30,7 +30,7 @@ def build(config: Config) -> tuple[bytes, str]:
               "{{BASE_URL}}": config.base_url, "{{VERSION}}": __version__}
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        for f in sorted(p for p in TEMPLATE.rglob("*") if p.is_file()):
+        for f in sorted(p for p in TEMPLATE.rglob("*") if p.is_file() and "__pycache__" not in p.parts):
             text = f.read_text(encoding="utf-8")
             for k, v in values.items():
                 text = text.replace(k, v)
