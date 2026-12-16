@@ -1,0 +1,6 @@
+{
+  "name": "{{PLUGIN_NAME}}",
+  "version": "{{VERSION}}",
+  "displayName": "{{BRAND_NAME}}",
+  "description": "Connects Claude to your team's {{BRAND_NAME}} workspace: reports finished work, delivers proposals from colleagues, keeps project roadmaps current."
+}

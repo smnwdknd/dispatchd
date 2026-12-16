@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "{{PLUGIN_NAME}}": {
+      "type": "http",
+      "url": "{{BASE_URL}}/agent"
+    }
+  }
+}

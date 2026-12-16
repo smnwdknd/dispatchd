@@ -1,0 +1,38 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "plugin:{{PLUGIN_NAME}}:{{PLUGIN_NAME}}",
+            "tool": "pulse",
+            "input": {
+              "session_id": "${session_id}",
+              "cwd": "${cwd}",
+              "hook": "UserPromptSubmit"
+            },
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "plugin:{{PLUGIN_NAME}}:{{PLUGIN_NAME}}",
+            "tool": "stop_check",
+            "input": {
+              "session_id": "${session_id}",
+              "cwd": "${cwd}",
+              "stop_hook_active": "${stop_hook_active}"
+            },
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

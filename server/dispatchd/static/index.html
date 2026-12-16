@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:,">
+<title>{{BRAND}}</title>
+<script src="static/theme.js"></script>
+<link rel="preload" href="static/fonts/inter-tight.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="static/fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="static/app.css">
+</head>
+<body>
+<a class="skip" href="#app">Zum Inhalt springen</a>
+<header class="bar" id="top">
+  <div class="bar-in">
+    <a class="mark" href="#arbeit" data-route>
+      <span class="brand" id="brand">{{BRAND}}</span>
+    </a>
+    <nav class="nav" id="nav" aria-label="Bereiche"></nav>
+  </div>
+</header>
+<main id="app" tabindex="-1">
+  <div class="skeleton" aria-busy="true" aria-label="Wird geladen">
+    <div class="sk sk-title"></div>
+    <div class="sk sk-line"></div>
+    <div class="sk-grid"><div class="sk sk-card"></div><div class="sk sk-card"></div></div>
+    <div class="sk sk-row"></div>
+    <div class="sk sk-row"></div>
+    <div class="sk sk-row"></div>
+  </div>
+</main>
+<div class="toast" id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
+<footer class="foot">
+  <p><span id="foot-brand">Dispatchd</span></p>
+</footer>
+<script src="static/app.js"></script>
+</body>
+</html>

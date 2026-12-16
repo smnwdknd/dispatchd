@@ -1,0 +1,22 @@
+# Dispatchd: eine Instanz. Port nur auf 127.0.0.1, TLS macht der Reverse Proxy davor.
+services:
+  dispatchd:
+    build:
+      context: ./src
+      dockerfile: deploy/Dockerfile
+    image: dispatchd:local
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "127.0.0.1:${DISPATCHD_PORT:-8801}:8790"
+    volumes:
+      - ./data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    pids_limit: 256

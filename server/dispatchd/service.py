@@ -1,0 +1,1606 @@
+"""Fachlogik: Begrüßung, Bericht, Stop-Prüfung, Vorschläge, Zustellung, Lesen.
+
+Kennt weder HTTP noch MCP. Jede Methode bekommt den Aufrufer (aus dem Token) und liefert Text
+oder Daten. Fachliche Fehler sind `Refused` mit einem Satz für das Modell.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import threading
+import time
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from dispatchd import guard, roadmap
+from dispatchd.config import Config
+from dispatchd.kurator import GitError, Repo
+from dispatchd.store import KZ_RE, Store, iso, utcnow
+
+REF = re.compile(r"^(?:t-[a-z0-9]{5}|h-[0-9a-f]{8})$")
+SESSION = re.compile(r"^[\w.:-]{1,128}$")
+SNAPSHOT_TTL = 60  # Sekunden
+ACTIVE_MIN = 10  # „arbeitet gerade“
+STUCK_DAYS = 14
+RETRY = ("push_failed", "sync_failed", "no_repo")
+VIA_WORD = {"claude": "per Claude", "hand": "per Hand"}
+# Wer einem Kollegen von Dateien erzählt, muss sagen, wo sie liegen: dessen Claude findet sie sonst nicht.
+FILE_WORDS = re.compile(
+    r"\b(?:dateien?|files?|pdfs?|zeichnung(?:en)?|dokument(?:e|en)?|fotos?|videos?|scans?|exporte?|anhang|anhänge"
+    r"|[\w-]+\.(?:pdf|docx?|xlsx?|pptx?|step|stp|stl|dxf|dwg|png|jpe?g|zip|csv|txt|md))\b", re.I)
+HAS_PATH = re.compile(r"[\w .-]+/[\w .-]+")
+
+
+@dataclass(frozen=True)
+class Caller:
+    """Wer ruft auf. Kommt aus dem Token oder dem Geräte-Cookie, nie aus Argumenten."""
+
+    person_id: int
+    device_id: int
+    kz: str
+    name: str
+    role: str
+    client_id: str = ""
+
+
+class Refused(Exception):
+    """Fachlicher Fehler. Der Text geht an das Modell und enthält nie den abgelehnten Inhalt."""
+
+
+def _clip(text: Any, n: int) -> str:
+    return re.sub(r"\s+", " ", str(text or "")).strip()[:n]
+
+
+def _ai_act(value: Any) -> str:
+    v = str(value or "").strip().lower()
+    if v and v not in ("intern", "kunde", "oeffentlich", "offen"):
+        raise Refused("ai_act ist intern, kunde, oeffentlich oder offen.")
+    return v
+
+
+def _slug(title: str) -> str:
+    t = title.lower()
+    for a, b in (("ä", "ae"), ("ö", "oe"), ("ü", "ue"), ("ß", "ss")):
+        t = t.replace(a, b)
+    return re.sub(r"[^a-z0-9]+", "-", t).strip("-")[:60]
+
+
+class Service:
+    def __init__(self, store: Store, config: Config, repo: Repo | None = None):
+        self.store = store
+        self.config = config
+        self.repo = repo
+        self._git = threading.Lock()  # der Klon gehört einem Schreiber zur Zeit
+        self._snap: dict[str, Any] = {"at": -1e9, "projects": [], "timeline": [], "stale": repo is None}
+        self.instance = hashlib.sha256(config.secret_key()).hexdigest()[:6]
+
+    # -- Hilfen -------------------------------------------------------------
+
+    def today(self) -> str:
+        return datetime.now(ZoneInfo(self.config.tz)).date().isoformat()
+
+    def blocklist(self) -> list[str]:
+        path = self.config.data / "blocklist.txt"
+        if not path.exists():
+            return []
+        return [z.strip() for z in path.read_text(encoding="utf-8").splitlines()
+                if z.strip() and not z.startswith("#")]
+
+    def in_scope(self, person, cwd: str) -> bool:
+        scope = (person["scope"] or self.config.scope or "all").strip()
+        if scope == "all" or not cwd:  # ohne cwd ruft das Modell selbst auf (Chat): das ist Absicht
+            return True
+        return any(p.strip() and p.strip() in cwd for p in scope.split(","))
+
+    @staticmethod
+    def resolve_project(cwd: str, projects: list[dict[str, Any]],
+                        every: list[dict[str, Any]] | None = None) -> tuple[str | None, str, list[str]]:
+        """Projekt einer Sitzung aus dem Arbeitsordner. projects: nur die, an denen die Person beteiligt ist.
+        Stufen: 1 Pfad projekte/<Ordner>/<slug>, 2 Ordnername = slug, 3 Ordner, den die Roadmap nennt.
+        Gibt (Schlüssel oder None, Regel, Kandidaten) zurück. Nur ein eindeutiger Treffer zählt."""
+        cwd = roadmap.norm_path(cwd)
+        if not cwd:
+            return None, "", []
+        if (m := re.search(r"(?:^|/)projekte/([^/]+)/([^/]+)", cwd)):
+            hit = [p["key"] for p in projects if p["key"].lower() == f"{m.group(1)}/{m.group(2)}"]
+            if hit:
+                return hit[0], "pfad", hit
+
+        def pick(scored: list[tuple[int, str]], rule: str):
+            if not scored:
+                return None
+            best = max(s for s, _ in scored)
+            keys = sorted({k for s, k in scored if s == best})
+            return (keys[0] if len(keys) == 1 else None), rule, keys
+
+        parts = [re.sub(r"^\d+[_-]", "", c).replace("_", "-") for c in cwd.split("/")]
+        by_name = [(i, p["key"]) for p in projects for i, c in enumerate(parts) if c == p["slug"].lower()]
+        if (r := pick(by_name, "ordnername")):
+            return r
+        seen: dict[str, int] = {}
+        for p in every or projects:  # gezählt über alle Roadmaps, nicht nur die eigenen
+            for h in p.get("hints", []):
+                seen[h] = seen.get(h, 0) + 1
+        # ponytail: ein Ordner, den mehrere Roadmaps nennen (z. B. der Arbeitsbereich), zählt für keine
+        by_hint = [(len(h), p["key"]) for p in projects for h in p.get("hints", [])
+                   if seen.get(h) == 1 and (cwd == h or cwd.startswith(h + "/"))]
+        return pick(by_hint, "ordner in roadmap") or (None, "", [])
+
+    def _sid_or_recent(self, caller, session_id: Any) -> str:
+        if str(session_id or "").strip():
+            return self._sid(session_id)
+        mine = [x for x in self.store.active_sessions(utcnow() - timedelta(hours=1))
+                if x["person_id"] == caller.person_id]
+        if mine:
+            return max(mine, key=lambda x: x["last_seen"])["session_id"]
+        return f"auto-{caller.kz}-{self.today()}"
+
+    def _sid(self, session_id: Any) -> str:
+        sid = str(session_id or "").strip()
+        if not SESSION.match(sid):
+            raise Refused("session_id fehlt oder ist ungültig.")
+        return sid
+
+    def _guard(self, person_id: int, action: str, texts: list[str], max_len: int = 300) -> None:
+        v = guard.check(texts, self.blocklist(), self.config.guard_params, max_len=max_len)
+        if v:
+            rules = ",".join(sorted({x["rule"] for x in v}))
+            self.store.audit(f"person:{person_id}", action, None, f"rejected:{rules}")
+            raise Refused(guard.message(v, self.config.lang))
+
+    def _person(self, who: Any):
+        """Person über Kürzel, vollen Namen oder Vornamen."""
+        w = _clip(who, 80).lstrip("@").lower()
+        if not w:
+            return None
+        people = self.store.persons()
+        for p in people:
+            if p["kz"].lower() == w or p["name"].lower() == w:
+                return p
+        first = [p for p in people if p["name"].lower().split()[0] == w]
+        return first[0] if len(first) == 1 else None
+
+    def _require_location(self, text: str, location: str) -> None:
+        """Nennt ein Text an eine andere Person Dateien, muss der Ablageort dabeistehen."""
+        if FILE_WORDS.search(text) and not (HAS_PATH.search(location) or HAS_PATH.search(text)):
+            hint = f" Üblich ist: {self.config.files_hint}." if self.config.files_hint else ""
+            raise Refused("Der Text nennt Dateien, aber keinen Ablageort. Gib den Ordnerpfad an, unter dem sie "
+                          "liegen (bei einer mention im Feld where, bei tell im Feld location)." + hint
+                          + " Kennst du den Ort nicht, frag nach.")
+
+    def _people_line(self) -> str:
+        return ", ".join(f"{p['kz']} {p['name']}" for p in self.store.persons())
+
+    # -- Repo-Schnappschuss ---------------------------------------------------
+
+    def snapshot(self, force: bool = False) -> dict[str, Any]:
+        if self.repo is None:
+            return self._snap
+        if force or time.monotonic() - self._snap["at"] > SNAPSHOT_TTL:
+            with self._git:
+                if force or time.monotonic() - self._snap["at"] > SNAPSHOT_TTL:
+                    try:
+                        self.repo.ensure()
+                        self.repo.sync()
+                        tl = [{**{k: v for k, v in e.items() if k != "commit"}, "who": self._who(e.get("commit"))}
+                              for e in self.repo.timeline(14)]
+                        self._snap = {"at": time.monotonic(), "projects": self.repo.projects(),
+                                      "timeline": tl, "stale": False}
+                        try:
+                            self._notify_assignments()
+                        except Exception:  # ponytail: ein fehlender Hinweis darf den Schnappschuss nie kippen
+                            pass
+                    except (GitError, OSError):
+                        self._snap = {**self._snap, "at": time.monotonic(), "stale": True}
+            self.retry_pending()
+        return self._snap
+
+    def _mine(self, kz: str, project: dict[str, Any]) -> bool:
+        return kz in project["folder"].split("-") or kz in project["frontmatter"].get("mitglieder", [])
+
+    # -- Sichtbarkeit ------------------------------------------------------------
+    # Teamprojekt: zwei oder mehr Mitglieder (Ordner und `mitglieder`). Sieht jeder.
+    # Eigenes Projekt: ein Mitglied. Sieht das Team erst, wenn der Eigentümer es freigibt.
+    # Ausblenden gilt nur für die Person selbst. Alles ist Anzeige, kein Zugriffsschutz: das Repo bleibt lesbar.
+
+    @staticmethod
+    def _members(project: dict[str, Any]) -> set[str]:
+        return {str(m).strip() for m in project["frontmatter"].get("mitglieder", []) if str(m).strip()} \
+            | set(project["folder"].split("-"))
+
+    def _owner(self, project: dict[str, Any]) -> str | None:
+        """Eigentümer eines eigenen Projekts, None bei einem Teamprojekt."""
+        m = self._members(project)
+        return next(iter(m)) if len(m) == 1 else None
+
+    def _view(self, caller) -> tuple[set[str], set[str]]:
+        return self.store.shared_keys(), self.store.hidden_keys(caller.person_id)
+
+    def _shown(self, project: dict[str, Any], view: tuple[set[str], set[str]]) -> bool:
+        """Steht das Projekt in den Team-Ansichten (Team, Zeitstrahl, Hängt) dieser Person?"""
+        shared, hidden = view
+        return project["key"] not in hidden and (self._owner(project) is None or project["key"] in shared)
+
+    def share(self, caller, key: str, on: bool) -> str:
+        p = self._project(_clip(key, 200))
+        if p is None:
+            raise Refused("Dieses Projekt gibt es nicht.")
+        owner = self._owner(p)
+        if owner is None:
+            raise Refused("Teamprojekte sieht das Team immer.")
+        if owner != caller.kz:
+            raise Refused("Nur der Eigentümer gibt ein eigenes Projekt frei.")
+        self.store.set_shared(p["key"], caller.person_id, on)
+        self.store.audit(f"person:{caller.person_id}", "project.share", p["key"], "on" if on else "off")
+        return "Das Team sieht dieses Projekt jetzt." if on else "Das Projekt ist jetzt nur für dich sichtbar."
+
+    def hide(self, caller, key: str, on: bool) -> str:
+        p = self._project(_clip(key, 200))
+        if p is None:
+            raise Refused("Dieses Projekt gibt es nicht.")
+        self.store.set_hidden(caller.person_id, p["key"], on)
+        return "Ausgeblendet. Nur du siehst es nicht mehr." if on else "Wieder eingeblendet."
+
+    # -- Arbeiten auf der Website ------------------------------------------------
+    # Mitglieder ändern Aufgaben direkt. Alle anderen schicken einen Vorschlag.
+    # Eine Aufgabe für eine andere Person ist immer ein Vorschlag, den diese annimmt.
+    # Ein Klick ist ein Ereignis und ein Commit. Kein Bericht: Sitzung und Stop-Hook bleiben unberührt.
+
+    def _visible(self, caller, p: dict[str, Any]) -> bool:
+        owner = self._owner(p)
+        return owner is None or owner == caller.kz or p["key"] in self.store.shared_keys()
+
+    def _open_project(self, caller, key: str) -> dict[str, Any]:
+        p = self._project(_clip(key, 200))
+        if p is None:
+            self.snapshot(force=True)
+            p = self._project(_clip(key, 200))
+        if p is None or not self._visible(caller, p):
+            raise Refused("Dieses Projekt gibt es nicht oder es ist nicht für das Team freigegeben.")
+        return p
+
+    def _write(self, caller, project: str, ops: list[dict], summary: str) -> dict[str, Any]:
+        event_id = self.store.add_event(caller.person_id, None, "web", project, {"ops": ops, "summary": summary})
+        r = self._apply(event_id, caller.kz, project, ops, summary)
+        self.store.audit(f"person:{caller.person_id}", "web.write", project, "ok" if r.get("ok") else str(r.get("error")))
+        if not r.get("ok"):
+            if r.get("error") in RETRY:
+                raise Refused("Gespeichert. Die Roadmap ist gerade nicht erreichbar, der Eintrag folgt automatisch.")
+            raise Refused("Das ließ sich nicht in die Roadmap schreiben. Lade die Seite neu und versuch es noch einmal.")
+        bad = [x for x in r.get("results", []) if not x.get("ok")]
+        if bad:
+            raise Refused("Diese Aufgabe gibt es so nicht mehr. Lade die Seite neu.")
+        return r
+
+    def project_detail(self, caller, key: str) -> dict[str, Any]:
+        p = self._open_project(caller, key)
+        shared, hidden = self._view(caller)
+        names = {x["id"]: x for x in self.store.persons()}
+        props = [self._proposal_view(r, names) for r in self.store._all(
+            "SELECT * FROM proposals WHERE project = ? AND status = 'open' ORDER BY id DESC LIMIT 30", (p["key"],))]
+        return {
+            "key": p["key"], "title": p["title"] or p["slug"], "status": p["frontmatter"].get("status", ""),
+            "kind": "solo" if self._owner(p) else "team", "owner": self._owner(p),
+            "shared": p["key"] in shared, "hidden": p["key"] in hidden,
+            "members": sorted(self._members(p)), "can_edit": caller.kz in self._members(p),
+            "goal": p["goal"], "stand": p["stand"], "changed": p["changed"],
+            "tasks": [{**{k: t[k] for k in ("ref", "text", "done", "doing", "assignee", "by", "via", "due", "date",
+                                            "phase")},
+                       **self._hist(p, t)} for t in p["tasks"]][:400],
+            "phases": self._phases(p["tasks"]),
+            "decisions": p["decisions"][:50],
+            "activity": [e for e in self.snapshot()["timeline"] if f"{e['folder']}/{e['slug']}" == p["key"]][:60],
+            "proposals": props,
+            "head": self._head(p, props),
+            "chat": [self._chat_view(r, names) for r in self.store.chat(p["key"])],
+        }
+
+    @staticmethod
+    def _chat_view(r, names) -> dict[str, Any]:
+        return {"id": r["id"], "from": names[r["from_person"]]["kz"] if r["from_person"] in names else "?",
+                "text": r["text"], "at": r["created"]}
+
+    def say(self, caller, key: str, text: Any, location: Any = "") -> str:
+        """Beitrag im Projekt-Chat. Die anderen Beteiligten bekommen ihn auch mit ihrer nächsten Eingabe."""
+        p = self._open_project(caller, key)
+        if caller.kz not in self._members(p):
+            raise Refused("Im Projekt-Chat schreiben nur die Beteiligten.")
+        text, location = _clip(text, 1000), _clip(location, 300)
+        if not text:
+            raise Refused("Die Nachricht ist leer.")
+        self._guard(caller.person_id, "chat.guard", [text, location], max_len=1000)
+        self._require_location(text, location)
+        if location:
+            text = f"{text} Ablageort: {location}"
+        others = [x for x in self.store.persons() if x["kz"] in self._members(p) and x["id"] != caller.person_id]
+        note = f"(Projekt-Chat {p['key']}) {text}"
+        self.store.add_chat(p["key"], caller.person_id, text, [(x["id"], note) for x in others])
+        self.store.audit(f"person:{caller.person_id}", "chat.say", p["key"], "ok")
+        names = ", ".join(x["name"] for x in others)
+        return f"Gesendet. Bei {names} erscheint es mit der nächsten Eingabe in Claude." if others else "Gespeichert."
+
+    def hand_over(self, caller, key: str, ref: str, to: Any, where: Any = "") -> str:
+        """Offene Aufgabe einer Person vorschlagen. Sie wechselt erst mit der Annahme, die Zeile bleibt dieselbe."""
+        p = self._open_project(caller, key)
+        if caller.kz not in self._members(p):
+            raise Refused("Nur Beteiligte geben Aufgaben weiter.")
+        t = next((x for x in p["tasks"] if x["ref"] == _clip(ref, 20) and not x["done"]), None)
+        if t is None:
+            raise Refused("Diese offene Aufgabe gibt es so nicht mehr. Lade die Seite neu.")
+        target = self._person(to)
+        if target is None:
+            raise Refused("Diese Person ist im Team nicht bekannt.")
+        if target["id"] == caller.person_id:
+            raise Refused("Für dich selbst gibt es „Übernehmen“.")
+        if t["assignee"] == target["kz"]:
+            raise Refused(f"Die Aufgabe liegt schon bei {target['name']}.")
+        if t["assignee"] and t["assignee"] != caller.kz:
+            owner = self._person(t["assignee"])
+            raise Refused(f"Die Aufgabe gehört {owner['name'] if owner else t['assignee']}. Frag zuerst dort nach.")
+        if self.store._one("SELECT 1 FROM proposals WHERE project = ? AND ref = ? AND status = 'open'", (p["key"], t["ref"])):
+            raise Refused("Diese Aufgabe liegt schon als Vorschlag bei jemandem.")
+        where = _clip(where, 300)
+        if where:
+            self._guard(caller.person_id, "web.guard", [where])
+        self._require_location(t["text"], where)
+        pid = self.store.add_proposal(caller.person_id, target["id"], p["key"], _clip(t["text"], 300), "", where,
+                                      via="hand", ref=t["ref"])
+        return f"Vorschlag P{pid} an {target['name']} gesendet. Die Aufgabe wechselt erst mit der Annahme."
+
+    def board(self, caller, action: str, project: str = "", ref: str = "", text: str = "", to: str = "",
+              due: str = "", where: str = "") -> dict[str, Any]:
+        """Projektseite in der Claude-App: lesen und die festen Aktionen, dieselben Regeln wie im Browser."""
+        action = _clip(action, 20)
+        if action == "read":
+            return {"ok": True, "project": self.project_detail(caller, project)}
+        out: dict[str, Any] = {"ok": True}
+        if action == "prompt":
+            out["prompt"] = self.task_prompt(caller, project, ref)
+            out["message"] = "Auftrag erstellt."
+        elif action in ("done", "reopen", "start", "stop", "assign_me", "unassign", "due"):
+            out["message"], new = self.task_action(caller, project, ref, action, due)
+            if action == "start":
+                out["prompt"] = self.task_prompt(caller, project, new)
+        elif action == "hand_over":
+            out["message"] = self.hand_over(caller, project, ref, to, where)
+        elif action in ("task", "decision", "stand"):
+            out["message"] = self.compose(caller, project, action, text, to, due, where)
+        elif action == "say":
+            out["message"] = self.say(caller, project, text, where)
+        elif action in ("accept", "decline"):
+            out["message"] = self.respond(caller, ref, action == "accept", text)
+        elif action in ("draft_ok", "draft_comment", "draft_release"):
+            out["message"] = self.draft(caller, ref, action[6:], text)
+        else:
+            raise Refused("Diese Aktion gibt es nicht.")
+        return out
+
+    def _head(self, p, props) -> dict[str, Any]:
+        """Projektkopf: Lage auf einen Blick. Ziel, Phase, Zustand, nächster Schritt, frei, läuft bei.
+        Ohne Phasen gilt die ganze Liste „Offen“ als aktuelle Phase."""
+        tasks = [t for t in p["tasks"] if not t["done"]]
+        phases = self._phases(p["tasks"])
+        cur = next((i for i, ph in enumerate(phases) if ph["open"]), None)
+        now = [t for t in tasks if cur is None or t.get("phase") == phases[cur]["name"]] or tasks
+        names = {x["kz"]: x["name"] for x in self.store.persons()}
+        short = lambda t: {"ref": t["ref"], "text": t["text"], "assignee": t["assignee"], "doing": t["doing"]}
+        running = [short(t) for t in tasks if t["doing"]]
+        nxt = next((t for t in now if not t["doing"]), now[0]) if now else None
+        asked = {x.get("ref") for x in props if x.get("ref")}  # liegt als Vorschlag bei jemandem: nicht frei
+        free = [short(t) for t in now if not t["assignee"] and t is not nxt and t["ref"] not in asked]
+        waiting = sorted({names.get(x["to"], x["to"]) for x in props}
+                         | {names.get(kz, kz) for d in self.store.drafts() if d["project"] == p["key"]
+                            for kz in self.draft_view(d)["missing"] + [self.draft_view(d)["owner"]]})
+        age = self._age((p["changed"] or "")[:10] or None)
+        status = p["frontmatter"].get("status", "")
+        if status and status != "aktiv":
+            state = {"word": status, "tone": None}
+        elif waiting:
+            state = {"word": "wartet auf " + ", ".join(waiting), "tone": "warn"}
+        elif running or (age is not None and age <= 7):
+            state = {"word": "läuft", "tone": "ok"}
+        elif not tasks:
+            state = {"word": "keine offenen Aufgaben", "tone": None}
+        elif age is not None and age <= 14:
+            state = {"word": "ruhig", "tone": None}
+        else:  # ponytail: Projektebene, nicht je Aufgabe; sonst „hängt“ fast jedes Projekt (553 alte Aufgaben)
+            state = {"word": f"ruht seit {age} Tagen" if age is not None else "ruht", "tone": "warn"}
+        return {
+            "goal": p["goal"], "state": state,
+            "phase": ({"index": cur + 1, "count": len(phases), "name": phases[cur]["name"]} if cur is not None else None),
+            "next": short(nxt) if nxt else None,
+            "running": running[:8], "free": free[:5], "free_n": len(free),
+        }
+
+    def task_action(self, caller, key: str, ref: str, action: str, value: str = "") -> str:
+        p = self._open_project(caller, key)
+        if caller.kz not in self._members(p):
+            raise Refused("Nur Beteiligte ändern Aufgaben. Schick stattdessen einen Vorschlag.")
+        t = next((x for x in p["tasks"] if x["ref"] == _clip(ref, 20)), None)
+        if t is None:
+            raise Refused("Diese Aufgabe gibt es so nicht mehr. Lade die Seite neu.")
+        value = _clip(value, 20)
+        if action in ("start", "assign_me"):
+            self._not_asked(p["key"], t, caller)
+        ops = {
+            "done": [{"op": "done", "id": t["ref"]}],
+            "reopen": [{"op": "reopen", "id": t["ref"]}],
+            "start": [{"op": "update", "id": t["ref"], "doing": True}]
+            + ([] if t["assignee"] else [{"op": "update", "id": t["ref"], "assignee": caller.kz}]),
+            "stop": [{"op": "update", "id": t["ref"], "doing": False}],
+            "assign_me": [{"op": "update", "id": t["ref"], "assignee": caller.kz}],
+            "unassign": [{"op": "update", "id": t["ref"], "assignee": "", "doing": False}],
+            "due": [{"op": "update", "id": t["ref"], "due": value}],
+        }.get(_clip(action, 20))
+        if ops is None:
+            raise Refused("Diese Aktion gibt es nicht.")
+        if action == "due" and value and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+            raise Refused("Das Datum hat nicht die Form JJJJ-MM-TT.")
+        if action == "start" and len(ops) == 2:  # ein Commit, eine Zeile: beide Felder in einer Änderung
+            ops = [{"op": "update", "id": t["ref"], "doing": True, "assignee": caller.kz}]
+        r = self._write(caller, p["key"], ops, f"{action} {_clip(t['text'], 40)}")
+        new_ref = next((x.get("id") for x in r.get("results", []) if x.get("id")), t["ref"])
+        if action == "done" and t.get("by"):
+            giver = self._person(t["by"])
+            if giver is not None and giver["id"] != caller.person_id:
+                self.store.add_message(caller.person_id, giver["id"], f"Erledigt: „{_clip(t['text'], 200)}“ ({p['key']}).")
+        return {"done": "Erledigt.", "reopen": "Wieder offen.", "start": "Läuft.", "stop": "Pausiert.",
+                "assign_me": "Du bist jetzt zuständig.", "unassign": "Niemand ist mehr zuständig.",
+                "due": "Termin gespeichert." if value else "Termin entfernt."}[action], new_ref
+
+    def task_prompt(self, caller, key: str, ref: str) -> str:
+        """Auftrag für die Claude-Sitzung des Projekts: was gerade dran ist und wie es zurückgemeldet wird."""
+        p = self._open_project(caller, key)
+        t = next((x for x in p["tasks"] if x["ref"] == _clip(ref, 20)), None)
+        if t is None:
+            raise Refused("Diese Aufgabe gibt es so nicht mehr. Lade die Seite neu.")
+        who = lambda kz: (self._person(kz)["name"] if kz and self._person(kz) else kz) or ""
+        lines = [f"Dispatchd-Auftrag von {caller.name}: Wir arbeiten jetzt an dieser Aufgabe.", "",
+                 f"Projekt: {p['title'] or p['slug']} ({p['key']})",
+                 f"Roadmap: {p['path']}",
+                 f"Aufgabe: {t['text']}",
+                 f"Kennung: {t['ref']}"]
+        meta = [x for x in (f"zuständig: {who(t['assignee'])}" if t["assignee"] else "",
+                            f"Termin: {t['due']}" if t["due"] else "",
+                            f"vergeben von: {who(t['by'])} ({VIA_WORD.get(t['via'], 'Weg nicht erfasst')})" if t["by"] else "") if x]
+        if meta:
+            lines.append("; ".join(meta).capitalize())
+        if p["goal"]:
+            lines.append(f"Ziel des Projekts: {p['goal']}")
+        if p["stand"]:
+            lines.append(f"Stand: {p['stand']}")
+        if p["decisions"]:
+            d = p["decisions"][0]
+            lines.append(f"Letzte Entscheidung ({d['date']}): {d['text']}")
+        if self.config.files_hint:
+            lines.append("Dateien: " + self.config.files_hint.replace("<Projekt-Schlüssel>", p["key"]))
+        lines += ["", "So gehst du vor:",
+                  "1. Lies die Roadmap. Kläre offene Fragen mit mir, bevor du etwas baust.",
+                  f"2. Halte Zwischenschritte, Entscheidungen und neue offene Punkte mit dem Werkzeug report fest "
+                  f"(project: {p['key']}).",
+                  f"3. Ist die Aufgabe fertig, melde sie mit report und done: [\"{t['ref']}\"]. Dispatchd hakt sie dann ab."]
+        return "\n".join(lines)
+
+    def compose(self, caller, key: str, kind: str, text: str, to: str = "", due: str = "", where: str = "") -> str:
+        """Eingabefeld der Projektseite: Aufgabe, Entscheidung oder Stand."""
+        p = self._open_project(caller, key)
+        text, where, due = _clip(text, 300), _clip(where, 300), _clip(due, 20)
+        if not text:
+            raise Refused("Das Feld ist leer.")
+        if due and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", due):
+            raise Refused("Das Datum hat nicht die Form JJJJ-MM-TT.")
+        self._guard(caller.person_id, "web.guard", [text] + ([where] if where else []))
+        member = caller.kz in self._members(p)
+        target = self._person(to) if _clip(to, 80) else None
+        if _clip(to, 80) and target is None:
+            raise Refused("Diese Person ist im Team nicht bekannt.")
+        if kind == "task" and target is not None and target["id"] != caller.person_id:
+            if FILE_WORDS.search(text) and not (HAS_PATH.search(where) or HAS_PATH.search(text)):
+                hint = f" Üblich ist: {self.config.files_hint}." if self.config.files_hint else ""
+                raise Refused("Der Text nennt Dateien. Trag im Feld Ablageort den Ordnerpfad ein, damit "
+                              + target["name"] + " sie findet." + hint)
+            pid = self.store.add_proposal(caller.person_id, target["id"], p["key"], text, "", where, via="hand")
+            return f"Vorschlag P{pid} an {target['name']} gesendet. Eine Aufgabe wird daraus erst mit der Annahme."
+        if not member:
+            raise Refused("Nur Beteiligte schreiben direkt in dieses Projekt. Wähle eine Person und schick einen Vorschlag.")
+        if kind == "task":
+            op = {"op": "open", "text": text, "by": caller.kz, "via": "hand",
+                  **({"assignee": caller.kz} if target is not None else {}),
+                  **({"due": due} if due else {})}
+            r = self._write(caller, p["key"], [op], "Aufgabe " + _clip(text, 40))
+            return f"Aufgabe {r['results'][0].get('id', '')} angelegt."
+        if kind == "decision":
+            self._write(caller, p["key"], [{"op": "decision", "text": text}], "Entscheidung " + _clip(text, 40))
+            return "Entscheidung eingetragen."
+        if kind == "stand":
+            self._write(caller, p["key"], [{"op": "stand", "text": text}], "Stand " + _clip(text, 40))
+            return "Stand eingetragen."
+        raise Refused("Wähle Aufgabe, Entscheidung oder Stand.")
+
+    def _project(self, key: str) -> dict[str, Any] | None:
+        return next((p for p in self.snapshot()["projects"] if p["key"] == key), None)
+
+    def _apply(self, event_id: int, kz: str, project: str, ops: list[dict], summary: str) -> dict[str, Any]:
+        if self.repo is None:
+            r: dict[str, Any] = {"ok": False, "error": "no_repo"}
+        else:
+            with self._git:
+                try:
+                    self.repo.ensure()
+                    r = self.repo.apply_event(f"{self.instance}-{event_id}", kz, project, ops, self.today(), summary)
+                except (GitError, OSError):
+                    r = {"ok": False, "error": "sync_failed"}
+        if r.get("ok"):
+            status = "applied"
+            self._snap["at"] = -1e9  # nächster Lesezugriff holt den neuen Stand
+        else:
+            status = "pending" if r.get("error") in RETRY else "rejected"
+        self.store.set_event(event_id, status, {k: v for k, v in r.items() if k != "known"})
+        return r
+
+    def retry_pending(self) -> int:
+        """Ereignisse, die am Git gescheitert sind, erneut anwenden."""
+        n = 0
+        for e in self.store.events("pending", 50):
+            p = json.loads(e["payload"])
+            if not p.get("ops"):
+                continue
+            person = self.store.person(e["person_id"])
+            if self._apply(e["id"], person["kz"], e["project"], p["ops"], p.get("summary", "")).get("ok"):
+                n += 1
+        return n
+
+    # -- pulse ----------------------------------------------------------------
+
+    def pulse(self, caller, session_id: Any, cwd: str = "", repo: str = "", choice: str = "") -> str:
+        sid = self._sid(session_id)
+        person = self.store.person(caller.person_id)
+        cwd = "" if cwd.startswith("${") else cwd
+        if not self.in_scope(person, cwd):
+            return ""  # außerhalb des Geltungsbereichs: nichts speichern, nichts sagen
+        try:
+            row, new = self.store.touch_session(sid, caller.person_id, _clip(cwd, 500), _clip(repo, 200))
+        except PermissionError:
+            return ""
+        choice = _clip(choice, 120)
+        if choice.lower() == "privat":
+            self.store.set_session_private(sid)
+            return (f"Gemerkt: Diese Sitzung ist privat. {self.config.brand_name} hält nichts davon fest. "
+                    f"Ruf in dieser Sitzung keine {self.config.brand_name}-Werkzeuge mehr auf.")
+        if choice:
+            p = self._project(choice)
+            if p is None or not self._mine(caller.kz, p):
+                raise Refused("Dieses Projekt gibt es nicht, oder es gehört nicht zu " + caller.name + ".")
+            self.store.set_session_project(sid, p["key"], overwrite=True)
+            return f"Gemerkt: Diese Sitzung gehört zum Projekt {p['key']} ({p['title'] or p['slug']}). " + self._open_line(p)
+        if row["private"]:
+            return ""
+        place = self._place(caller, sid, row["cwd"] or "") if (new or not row["project"]) else None
+        parts = [self._greeting(caller, place, sid) + f"\nDie session_id dieser Sitzung für report ist {sid}."] if new else []
+        news = self._deliver(caller, sid)
+        if news:
+            parts.append(news)
+        return "\n\n".join(parts)
+
+    def _place(self, caller, sid: str, cwd: str) -> tuple[str | None, list[str]]:
+        """Projekt der Sitzung aus dem Arbeitsordner; nur ein eindeutiger Treffer wird gemerkt."""
+        snap = self.snapshot()
+        mine = [p for p in snap["projects"] if self._mine(caller.kz, p)]
+        key, _, cands = self.resolve_project(cwd, mine, snap["projects"])
+        if key:
+            self.store.set_session_project(sid, key)
+        return key, cands
+
+    def _open_line(self, p) -> str:
+        todo = [t for t in p["tasks"] if not t["done"]][:6]
+        if not todo:  # wer was hat, damit niemand doppelt arbeitet
+            return ""
+        return f"Offen in {p['key']}: " + "; ".join(
+            f"{t['ref']} „{_clip(t['text'], 90)}“" + (f" (@{t['assignee']}{', läuft' if t['doing'] else ''})"
+                                                      if t["assignee"] else " (frei)") for t in todo) + "."
+
+    def _intake(self, caller, sid: str, mine: list, key: str | None) -> str:
+        """Startfragen, wörtlich. Jede Option sagt, was nach dem Klick passiert: niemand muss sie erklären."""
+        brand, firm = self.config.brand_name, self.config.firm_name
+        for_firm, in_firm = (firm, f"bei {firm}") if firm else ("die Firma", "in der Firma")
+        first = [p for p in mine if p["key"] == key] + [p for p in mine if p["key"] != key]
+        projs = "; ".join(f"Label „{_clip(p['title'] or p['slug'], 40)}“, Beschreibung „{self._head(p, [])['state']['word']}“"
+                          f" (Schlüssel für pulse: {p['key']})" for p in first[:3])
+        team = [f"{p['name']} ({p['kz']})" for p in self.store.persons() if p["kz"] != caller.kz]
+        q = lambda h, t, opts: f"header „{h}“, Frage „{t}“, Optionen: " + "; ".join(
+            f"Label „{a}“, Beschreibung „{b}“" for a, b in opts)
+        return "\n".join([
+            f"[{brand}-Startfragen] PFLICHT, bevor du auf die erste Nachricht eingehst: stelle diese Fragen mit "
+            "AskUserQuestion, Wortlaut genau wie hier, ohne eigene Erklärung davor. Erst danach bearbeitest du die "
+            "Nachricht. Gibt es andere Startfragen im Kontext (zum Beispiel [Team-Intake]), gelten nur diese hier.",
+            "FRAGE 1: " + q("Wofür?", "Wofür ist diese Sitzung?", [
+                ("Firmenprojekt", f"Arbeit für {for_firm}. Fortschritte landen im Projektstand, den das Team sieht."),
+                ("Privat", "Nichts davon erscheint im Team-Stand."),
+                ("Nur eine Frage", "Keine Projektarbeit, nichts wird festgehalten.")]) + ".",
+            f"  Privat oder Nur eine Frage: rufe pulse mit session_id {sid} und choice „privat“ auf. Danach in dieser "
+            f"Sitzung keine {brand}-Werkzeuge mehr.",
+            ("FRAGE 2 (nur bei Firmenprojekt): header „Projekt“, Frage „An welchem Projekt arbeitest du?“, Optionen: "
+             + projs + "; Label „Neues Projekt“, Beschreibung „Danach folgen drei kurze Fragen.“. "
+             f"Bestehendes Projekt: rufe pulse mit session_id {sid} und choice = Schlüssel des Projekts auf. "
+             "Ein anderes eigenes Projekt tippt der Nutzer über Other.") if projs else
+            "FRAGE 2 entfällt: Es gibt noch keine eigenen Projekte. Bei Firmenprojekt gleich weiter mit FRAGE 3.",
+            "FRAGE 3 (nur bei Neues Projekt): frag zuerst im Chat nach dem Projektnamen. Dann EIN AskUserQuestion-"
+            "Aufruf mit zwei Fragen: " + q("Mit wem?", "Allein oder mit anderen?", [
+                ("Allein", "Nur du arbeitest daran. Es startet sofort."),
+                ("Mit anderen", "Claude schreibt zuerst einen kurzen Plan. Die anderen sehen ihn, du gibst ihn frei.")])
+            + " UND " + q("Ergebnisse", "Wer sieht die Ergebnisse?", [
+                ("Nur intern", f"Nur Leute {in_firm}."), ("Kunde/Partner", "Ergebnisse gehen direkt nach draußen."),
+                ("Öffentlich", "Website, LinkedIn, Presse."), ("Weiß noch nicht", "Lässt sich später ändern.")]) + ".",
+            "  ai_act daraus: Nur intern = intern, Kunde/Partner = kunde, Öffentlich = oeffentlich, Weiß noch nicht = offen.",
+            f"  Allein: report mit session_id {sid}, new_project_title = Projektname, ai_act und, wenn genannt, goal.",
+            ("  Mit anderen: " + (f"beteiligt ist {team[0]}, keine weitere Frage." if len(team) == 1 else
+             "Namen ankreuzen lassen (AskUserQuestion, multiSelect, 2 bis 4 Namen je Frage, bei mehr als 4 gleichmäßig "
+             f"auf mehrere Fragen im selben Aufruf verteilen, header „Mit wem? 1/2“ usw.) aus: {', '.join(team)}.")
+             + " Dann Skill projekt-konzept und plan mit members und ai_act.") if team else
+            "  Mit anderen: Im Team ist noch niemand sonst angelegt. Sag das und lege das Projekt wie bei Allein an.",
+        ])
+
+    def _greeting(self, caller, place: tuple[str | None, list[str]] | None = None, sid: str = "") -> str:
+        brand, name, kz = self.config.brand_name, caller.name, caller.kz
+        snap = self.snapshot()
+        mine = [p for p in snap["projects"] if self._mine(kz, p)]
+        lines = [f"{brand}: Diese Sitzung gehört zu {name} ({kz}). {brand} pflegt den Stand der Projekte, "
+                 f"niemand führt Listen von Hand."]
+        person = self.store.person(caller.person_id)
+        if sid and person is not None and person["intake"]:
+            lines.insert(0, self._intake(caller, sid, mine, (place or (None, []))[0]))
+        if mine:
+            shown = ", ".join(f"{p['key']} ({p['title'] or p['slug']})" for p in mine[:25])
+            more = f" und {len(mine) - 25} weitere" if len(mine) > 25 else ""
+            lines.append(f"Projekte von {name}: {shown}{more}.")
+        elif snap.get("stale"):
+            lines.append("Die Projektliste ist gerade nicht erreichbar.")
+        tasks = [(p["key"], t) for p in snap["projects"] for t in p["tasks"]
+                 if not t["done"] and t["assignee"] == kz]
+        if tasks:
+            lines.append("Offene Aufgaben für " + name + ": "
+                         + "; ".join(f"{t['ref']} „{_clip(t['text'], 100)}“ ({key})" for key, t in tasks[:8]) + ".")
+        key, cands = place or (None, [])
+        if key and (p := self._project(key)):
+            lines.append(f"Diese Sitzung gehört zum Projekt {key} ({p['title'] or p['slug']}), erkannt am Arbeitsordner. "
+                         "report braucht dann kein project.")
+            if (o := self._open_line(p)):
+                lines.append(o)
+        elif len(cands) > 1:
+            lines.append("Zu welchem Projekt diese Sitzung gehört, ist nicht eindeutig: " + ", ".join(cands)
+                         + ". Frag einmal nach und nenne es im ersten report; danach merkt sich "
+                         + brand + " das Projekt.")
+        else:
+            lines.append("Zu welchem Projekt diese Sitzung gehört, ist offen. Geht es um Projektarbeit, frag einmal "
+                         "nach und nenne es im ersten report; danach merkt sich " + brand + " das Projekt.")
+        lines.append(
+            "Nach einem abgeschlossenen Schritt, einer Entscheidung oder einem neuen offenen Punkt hält das "
+            "Werkzeug report das fest (project wie oben). Beginnt die Arbeit an einer offenen Aufgabe, meldet "
+            "task mit action take das zuerst; gehört sie schon jemand anderem, nicht anfangen. Sagt " + name + ", dass jemand aus dem Team "
+            "etwas übernehmen könnte, gehört das als mention in denselben Bericht. Nicht in Berichte gehören "
+            "Geschäftsgeheimnisse, Zugangsdaten und Namen von Partnern, Kunden oder Lieferanten. "
+            "Geht es um Dateien für jemand anderen, steht immer der Ablageort dabei (Ordnerpfad"
+            + (f", üblich: {self.config.files_hint}" if self.config.files_hint else "") + "), "
+            "sonst findet dessen Claude sie nicht.")
+        lines.append("Neues Projekt mit mehreren Personen: erst ein Konzept über den Skill projekt-konzept und das "
+                     "Werkzeug plan; die verantwortliche Person gibt es frei, dann steht es in der Roadmap.")
+        lines.append("Team: " + self._people_line() + ".")
+        if person is not None and person["leitstand"]:
+            lines.append("Leitstand: Für " + name + " ist die Einrichtung des Leitstands (eigene Übersicht in der "
+                         "Claude-App) freigeschaltet. Biete sie einmal an, wenn es passt; dafür gibt es den Skill "
+                         "leitstand-einrichten. Nicht ungefragt starten.")
+        return "\n".join(lines)
+
+    def _deliver(self, caller, sid: str | None) -> str:
+        items = self.store.undelivered(caller.person_id)
+        if not items:
+            return ""
+        names = {p["id"]: p["name"] for p in self.store.persons()}
+        out, has_proposal = [], False
+        for it in items:
+            if it["kind"] == "proposal":
+                has_proposal = True
+                z = f"Vorschlag P{it['id']} von {names.get(it['from_person'], '?')} im Projekt {it['project']}: „{it['task']}“."
+                if it["done_when"]:
+                    z += f" Fertig, wenn: {it['done_when']}."
+                if it["where_text"]:
+                    z += f" Ort: {it['where_text']}."
+            elif it["kind"] == "answer":
+                who = names.get(it["to_person"], "?")
+                if it["status"] == "accepted":
+                    z = f"{who} hat Vorschlag P{it['id']} angenommen: „{it['task']}“."
+                else:
+                    z = f"{who} hat Vorschlag P{it['id']} abgelehnt: „{it['task']}“."
+                    if it["reason"]:
+                        z += f" Grund: {it['reason']}."
+            else:
+                z = f"Nachricht von {names.get(it['from_person'], '?')}: {it['text']}"
+            out.append("- " + z)
+            self.store.mark_delivered(caller.person_id, it["kind"], it["id"], sid)
+        text = f"{self.config.brand_name}: Neu für {caller.name}:\n" + "\n".join(out)
+        if has_proposal:
+            text += (f"\nÜber Annahme oder Ablehnung entscheidet {caller.name} selbst. "
+                     "Danach trägt das Werkzeug respond die Antwort ein.")
+        return text
+
+    # -- stop_check -----------------------------------------------------------
+
+    def stop_check(self, caller, session_id: Any, stop_hook_active: Any = "") -> str:
+        try:
+            sid = self._sid(session_id)
+        except Refused:
+            return ""
+        if str(stop_hook_active).strip().lower() in ("true", "1", "yes"):
+            return ""  # Claude läuft schon wegen dieses Hooks weiter: keine Schleife
+        s = self.store.session(sid)
+        if s is None or s["person_id"] != caller.person_id or s["private"]:
+            return ""
+        since = datetime.fromisoformat(s["last_report"] or s["first_seen"])
+        if utcnow() - since < timedelta(minutes=self.config.report_interval_min):
+            return ""
+        if self.repo is not None:
+            try:
+                with self._git:  # nur hier, nach der Frist: den neuesten Stand holen, sonst fehlt der direkte Commit
+                    self.repo.sync()
+            except (GitError, OSError):
+                pass
+        path = (self._project(s["project"]) or {}).get("path") if s["project"] else None
+        if any(c["kz"] == caller.kz and (path is None or path in c["paths"]) for c in self._direct(since)):
+            # Claude hat schon direkt in die Roadmap geschrieben: ein Bericht dazu würde Zeilen doppeln.
+            # Kennt die Sitzung ihr Projekt, zählt nur ein Commit in dessen Roadmap, sonst jeder dieser Person.
+            # ponytail: der Push des Stop-Hooks kommt oft erst nach diesem Aufruf, dann greift es beim nächsten Stop.
+            self.store.mark_report(sid)
+            return ""
+        mins = int((utcnow() - since).total_seconds() // 60)
+        reason = (
+            f"{self.config.brand_name}: Seit {mins} Minuten gibt es aus dieser Sitzung keinen Bericht. "
+            "Halte jetzt mit dem Werkzeug report fest, was erledigt, neu offen oder entschieden ist, "
+            "und nenne erwähnte Kolleginnen und Kollegen als mention. "
+            "Gab es nichts Festhaltenswertes, rufe report mit nothing=true auf. "
+            f"Die session_id für report ist {sid}.")
+        # additionalContext setzt die Unterhaltung fort, ohne dass Claude Code einen Hook-Fehler anzeigt
+        return json.dumps({"hookSpecificOutput": {"hookEventName": "Stop", "additionalContext": reason}},
+                          ensure_ascii=False)
+
+    # -- report ---------------------------------------------------------------
+
+    def report(self, caller, session_id: Any, project: str = "", done: list | None = None,
+               opened: list | None = None, decisions: list | None = None, mentions: list | None = None,
+               stand: str = "", nothing: bool = False, new_project_title: str = "", goal: str = "",
+               ai_act: str = "") -> str:
+        explicit = bool(str(session_id or "").strip())  # ohne Kennung: geratene Sitzung, kein Projekt daraus
+        sid = self._sid_or_recent(caller, session_id)
+        ai_act = _ai_act(ai_act)
+        try:
+            row, _ = self.store.touch_session(sid, caller.person_id)
+        except PermissionError:
+            raise Refused("Diese session_id gehört zu einer anderen Person.") from None
+        if row["private"]:
+            raise Refused("Diese Sitzung ist privat. Davon hält " + self.config.brand_name + " nichts fest.")
+        from_session = not str(project or "").strip() and explicit and bool(row["project"])
+        if from_session:
+            project = row["project"]
+        if nothing:
+            self.store.mark_report(sid)
+            return "Notiert: nichts zu berichten."
+        done = [_clip(x, 400) for x in (done or []) if _clip(x, 400)]
+        opened = [_clip(x, 400) for x in (opened or []) if _clip(x, 400)]
+        decisions = [_clip(x, 400) for x in (decisions or []) if _clip(x, 400)]
+        stand = _clip(stand, 400)
+        goal = _clip(goal, 400)
+        if goal and not decisions and not new_project_title:  # ein neues Ziel ist eine Entscheidung: der Grund gehört dazu
+            raise Refused("Ein neues Ziel braucht eine Zeile in decisions: was sich ändert und warum.")
+        ment = [{k: _clip((m or {}).get(k), 400) for k in ("person", "task", "done_when", "where")}
+                for m in (mentions or [])]
+        if not (done or opened or decisions or ment or stand or goal or new_project_title):
+            raise Refused("Der Bericht ist leer. Gab es nichts zu berichten, rufe report mit nothing=true auf.")
+
+        free = ([d for d in done if not REF.match(d)] + opened + decisions + ([stand] if stand else [])
+                + ([goal] if goal else [])
+                + [m[k] for m in ment for k in ("task", "done_when", "where") if m[k]])
+        self._guard(caller.person_id, "report.guard", free)
+
+        targets = []
+        for m in ment:
+            if not m["task"]:
+                raise Refused("Jede mention braucht eine Aufgabe (task).")
+            self._require_location(m["task"] + " " + m["done_when"], m["where"])
+            p = self._person(m["person"])
+            if p is None:
+                raise Refused("Eine erwähnte Person ist im Team nicht bekannt. Bekannt sind: "
+                              + self._people_line() + ". Frag nach, wer gemeint ist.")
+            targets.append(p)
+
+        project = _clip(project, 120)
+        proj = self._project(project)
+        created = proj is None and bool(new_project_title)
+        if created:
+            project = self._create_project(caller, new_project_title, ai_act)
+            proj = self._project(project)
+        if proj is None:
+            self.snapshot(force=True)
+            proj = self._project(project)
+        if proj is not None and not self._visible(caller, proj):
+            proj = None  # fremdes eigenes Projekt ohne Freigabe: wie nicht vorhanden, auch kein Hinweis darauf
+        if proj is None:
+            mine = [p["key"] for p in self.snapshot()["projects"] if self._mine(caller.kz, p)][:40]
+            raise Refused("Dieses Projekt gibt es nicht. Projekte von " + caller.name + ": "
+                          + (", ".join(mine) or "noch keine") + ". Für ein neues Projekt new_project_title setzen. "
+                          "Im Zweifel einmal nachfragen, zu welchem Projekt die Arbeit gehört.")
+
+        if explicit:
+            self.store.set_session_project(sid, project, overwrite=True)
+        by_ref = {t["ref"]: t for t in proj["tasks"]}
+        ops: list[dict] = []
+        for d in done:
+            ops.append({"op": "done", "id": d} if REF.match(d) else {"op": "done_new", "text": d})
+        for o in opened:
+            ops.append({"op": "open", "text": o, "by": caller.kz, "via": "claude"})
+        for m, p in zip(ment, targets):
+            if p["id"] == caller.person_id:  # sich selbst etwas vornehmen: direkt eine Aufgabe
+                ops.append({"op": "open", "text": m["task"], "assignee": caller.kz, "by": caller.kz, "via": "claude"})
+        for d in decisions:
+            ops.append({"op": "decision", "text": d})
+        if stand:
+            ops.append({"op": "stand", "text": stand})
+        if goal:
+            ops.append({"op": "goal", "text": goal})
+
+        summary = _clip(f"{len(done)} erledigt, {len(opened)} offen, {len(decisions)} entschieden", 60)
+        payload = {"done": done, "opened": opened, "decisions": decisions, "mentions": ment, "stand": stand,
+                   "ops": ops, "summary": summary}
+        event_id = self.store.add_event(caller.person_id, sid, "report", project, payload)
+        result = self._apply(event_id, caller.kz, project, ops, summary) if ops else {"ok": True, "results": []}
+
+        out = [f"Projekt {project} angelegt."] if created else []
+        if result.get("ok"):
+            res = result.get("results", [])
+            new_ids = [r["id"] for r, op in zip(res, ops) if r.get("ok") and op["op"] in ("open", "done_new")]
+            bad = [op.get("id") for r, op in zip(res, ops) if not r.get("ok") and op["op"] == "done"]
+            n_ok = sum(1 for r in res if r.get("ok"))
+            if ops:
+                out.append(f"Eingetragen in {project}" + (" (Projekt dieser Sitzung)" if from_session else "")
+                           + f": {n_ok} von {len(ops)} Einträgen."
+                           + (f" Neue Kennungen: {', '.join(new_ids)}." if new_ids else ""))
+            if bad:
+                out.append("Unbekannte Kennung: " + ", ".join(bad)
+                           + ". Die gültigen Kennungen zeigt status mit scope project:" + project + ".")
+            # wer die Aufgabe vergeben hat, erfährt vom Abschluss
+            for r, op in zip(res, ops):
+                t = by_ref.get(op.get("id")) if op["op"] == "done" and r.get("ok") else None
+                giver = self._person(t["by"]) if t and t.get("by") else None
+                if giver is not None and giver["id"] != caller.person_id:
+                    self.store.add_message(caller.person_id, giver["id"],
+                                           f"Erledigt: „{_clip(t['text'], 200)}“ ({project}).")
+        elif result.get("error") in RETRY:
+            out.append("Der Bericht ist gespeichert. Die Roadmap ist gerade nicht erreichbar, "
+                       "der Eintrag folgt automatisch.")
+        else:
+            out.append("Der Bericht ist gespeichert, aber kein Eintrag konnte in die Roadmap geschrieben werden.")
+
+        for m, p in zip(ment, targets):
+            if p["id"] != caller.person_id:
+                pid = self.store.add_proposal(caller.person_id, p["id"], project, m["task"], m["done_when"], m["where"],
+                                             via="claude")
+                out.append(f"Vorschlag P{pid} an {p['name']} gesendet. Eine Aufgabe wird daraus erst mit der Annahme.")
+        self.store.mark_report(sid)
+        self.store.audit(f"person:{caller.person_id}", "report", project,
+                         "ok" if result.get("ok") else str(result.get("error")))
+        return " ".join(out)
+
+    def task(self, caller, session_id: Any, ref: str, action: str, project: str = "", text: str = "",
+             reason: str = "") -> str:
+        """take: ich mache das (läuft, @ich). drop: wieder frei. retext: Text ändern. discard: verwerfen mit Grund."""
+        explicit = bool(str(session_id or "").strip())
+        sid = self._sid_or_recent(caller, session_id)
+        try:
+            row, _ = self.store.touch_session(sid, caller.person_id)
+        except PermissionError:
+            raise Refused("Diese session_id gehört zu einer anderen Person.") from None
+        project = _clip(project, 120) or (row["project"] if explicit else "") or ""
+        p = self._project(project) or (self.snapshot(force=True) and self._project(project))
+        if p is None:
+            mine = [x["key"] for x in self.snapshot()["projects"] if self._mine(caller.kz, x)][:40]
+            raise Refused("Projekt fehlt oder ist unbekannt. Projekte von " + caller.name + ": "
+                          + (", ".join(mine) or "noch keine") + ".")
+        if caller.kz not in self._members(p):
+            raise Refused("Nur Beteiligte ändern Aufgaben. Für andere: report mit mention.")
+        ref, action = _clip(ref, 20), _clip(action, 10)
+        t = next((x for x in p["tasks"] if x["ref"] == ref and not x["done"]), None)
+        if t is None:
+            raise Refused(f"Diese offene Aufgabe gibt es in {p['key']} nicht. Die Kennungen zeigt status mit "
+                          f"scope project:{p['key']}.")
+        owner = self._person(t["assignee"]) if t["assignee"] else None
+        other = owner is not None and owner["id"] != caller.person_id
+        name = owner["name"] if owner else ""
+        if action == "take":
+            self._not_asked(p["key"], t, caller)
+            if other:  # niemand fängt doppelt an
+                raise Refused(f"„{_clip(t['text'], 80)}“ gehört {name}" + (" und läuft gerade" if t["doing"] else "")
+                              + f". Nicht doppelt anfangen: {caller.name} soll {name} fragen, "
+                              "oder report schlägt mit mention eine Übergabe vor.")
+            ops = [{"op": "update", "id": ref, "doing": True, "assignee": caller.kz}]
+        elif action == "drop":
+            if other:
+                raise Refused(f"Die Aufgabe gehört {name}, nicht {caller.name}.")
+            ops = [{"op": "update", "id": ref, "doing": False, "assignee": ""}]
+        elif action == "retext":
+            text = _clip(text, 400)
+            if not text:
+                raise Refused("retext braucht den neuen Text.")
+            self._guard(caller.person_id, "task.guard", [text])
+            ops = [{"op": "retext", "id": ref, "text": text}]
+        elif action == "discard":
+            reason = _clip(reason, 300)
+            if not reason:
+                raise Refused("discard braucht einen Grund (reason).")
+            self._guard(caller.person_id, "task.guard", [reason])
+            ops = [{"op": "discard", "id": ref, "reason": reason}]
+        else:
+            raise Refused("action ist take, drop, retext oder discard.")
+        if explicit:
+            self.store.set_session_project(sid, p["key"], overwrite=True)
+        summary = _clip(f"{action} {t['text']}", 60)
+        event_id = self.store.add_event(caller.person_id, sid, "task", p["key"], {"ops": ops, "summary": summary})
+        r = self._apply(event_id, caller.kz, p["key"], ops, summary)
+        if not r.get("ok"):
+            if r.get("error") in RETRY:
+                return "Gespeichert. Die Roadmap ist gerade nicht erreichbar, der Eintrag folgt automatisch."
+            raise Refused("Das ließ sich nicht in die Roadmap schreiben.")
+        new = next((x.get("id") for x in r.get("results", []) if x.get("id")), ref)
+        return {"take": f"Übernommen: {new} läuft jetzt bei {caller.name}. Andere Sitzungen sehen das.",
+                "drop": f"Abgegeben: {new} ist wieder frei.",
+                "retext": f"Text von {new} geändert.",
+                "discard": f"Verworfen: „{_clip(t['text'], 80)}“, Grund steht unter Entscheidungen."}[action]
+
+    # -- Konzept neuer Teamprojekte (plan, draft) ---------------------------------
+
+    def plan(self, caller, title: str, members: list | None, goal: str, phases: list | None, scope: str = "",
+             owner: str = "", project: str = "", draft_id: Any = "", ai_act: str = "") -> str:
+        """Entwurf für ein Teamprojekt. Landet erst nach Freigabe durch die verantwortliche Person in der Roadmap."""
+        ai_act = _ai_act(ai_act)
+        kzs = {caller.kz}
+        for m in members or []:
+            p = self._person(m)
+            if p is None:
+                raise Refused("Unbekannte Person in members. Bekannt sind: " + self._people_line() + ".")
+            kzs.add(p["kz"])
+        if len(kzs) < 2:
+            raise Refused("Ein Konzept gibt es nur für Teamprojekte (mindestens zwei Personen). Ein eigenes Projekt "
+                          "legt report mit new_project_title an.")
+        d0 = self._draft(draft_id) if str(draft_id or "").strip() else None
+        if d0 is not None and caller.person_id != d0["owner"]:
+            own = self.store.person(d0["owner"])  # Überarbeitung durch den Autor: die Verantwortung bleibt
+        else:
+            own = self._person(owner) if str(owner or "").strip() else self.store.person(caller.person_id)
+        if own is None or own["kz"] not in kzs:
+            raise Refused("Die verantwortliche Person (owner) muss zu members gehören.")
+        title, goal, scope = _clip(title, 80), _clip(goal, 400), _clip(scope, 400)
+        if not title or not goal:
+            raise Refused("Titel und Ziel fehlen.")
+        clean: list[dict] = []
+        for ph in (phases or [])[:9]:
+            ph = ph or {}
+            steps = []
+            for st in (ph.get("steps") or [])[:16]:
+                st = st or {}
+                who = self._person(st.get("who")) if str(st.get("who") or "").strip() else None
+                if str(st.get("who") or "").strip() and (who is None or who["kz"] not in kzs):
+                    raise Refused("Jedes who muss eine Person aus members sein.")
+                if _clip(st.get("text"), 300):
+                    steps.append({"text": _clip(st.get("text"), 300), "done_when": _clip(st.get("done_when"), 200),
+                                  "who": who["kz"] if who else ""})
+            if _clip(ph.get("name"), 80) and steps:
+                clean.append({"name": _clip(ph.get("name"), 80), "steps": steps})
+        if not clean or len(clean) > 8 or sum(len(x["steps"]) for x in clean) > 60:
+            raise Refused("phases braucht 1 bis 8 Phasen mit Schritten, höchstens 15 je Phase und 60 insgesamt.")
+        self._guard(caller.person_id, "plan.guard", [title, goal, scope] + [x["name"] for x in clean]
+                    + [v for x in clean for st in x["steps"] for v in (st["text"], st["done_when"]) if v])
+        snap = self.snapshot()
+        if _clip(project, 120):
+            p = self._project(project)
+            if p is None or caller.kz not in self._members(p):
+                raise Refused("Dieses Projekt gibt es nicht, oder es gehört nicht zu " + caller.name + ".")
+            if not roadmap.blank(p):
+                raise Refused(f"{p['key']} hat schon Inhalt (Aufgaben, Ziel, Stand oder Entscheidungen). "
+                              "Ein Konzept gibt es nur für neue Projekte.")
+            key = p["key"]
+        else:
+            slug = _slug(title)
+            same = [p["key"] for p in snap["projects"] if p["slug"] == slug]
+            if same:  # keine Dublette, auch nicht in einem anderen Ordner
+                raise Refused(f"Ein Projekt dieses Namens gibt es schon: {', '.join(same)}. Gehört der Plan dazu, "
+                              "project setzen (nur wenn es noch keine Aufgaben hat); sonst einen anderen Titel wählen.")
+            key = f"{'-'.join(sorted(kzs))}/{slug}"
+        did = None
+        if d0 is not None:
+            d = d0
+            if d["status"] != "draft" or caller.person_id not in (d["author"], d["owner"]):
+                raise Refused("Diesen Entwurf können nur Autor oder Verantwortliche überarbeiten, solange er offen ist.")
+            did = d["id"]
+        elif any(d["project"] == key for d in self.store.drafts()):
+            raise Refused(f"Für {key} gibt es schon einen offenen Entwurf. Zum Überarbeiten draft_id setzen.")
+        did = self.store.save_draft(did, caller.person_id, own["id"], key, title, ",".join(sorted(kzs)),
+                                    json.dumps({"goal": goal, "scope": scope, "phases": clean, "ai_act": ai_act or (
+                                        json.loads(d0["payload"]).get("ai_act", "") if d0 is not None else "")},
+                                        ensure_ascii=False))
+        for kz in sorted(kzs - {caller.kz}):
+            self.store.add_message(caller.person_id, self._person(kz)["id"],
+                                   f"Konzept D{did} „{title}“ ({key}) zur Durchsicht. Ziel: {goal} Lesen: draft mit "
+                                   f"action read. Antwort: action ok oder comment. Freigeben kann {own['name']}.")
+        return (f"Entwurf D{did} für {key} gespeichert. Die Beteiligten bekommen ihn bei ihrer nächsten Eingabe. "
+                f"Freigeben kann {own['name']}, erst danach steht er in der Roadmap.")
+
+    def _draft(self, draft_id: Any):
+        try:
+            d = self.store.draft(int(str(draft_id).strip().lstrip("Dd")))
+        except ValueError:
+            d = None
+        if d is None:
+            raise Refused("Diesen Entwurf gibt es nicht.")
+        return d
+
+    def draft_view(self, d) -> dict[str, Any]:
+        kz = {p["id"]: p["kz"] for p in self.store.persons()}
+        pay = json.loads(d["payload"])
+        revs = [{"kz": kz.get(r["person_id"], "?"), "kind": r["kind"], "text": r["text"] or "",
+                 "current": r["version"] == d["version"], "at": r["created"]} for r in self.store.reviews(d["id"])]
+        members = d["members"].split(",")
+        oks = {r["kz"] for r in revs if r["kind"] == "ok" and r["current"]}
+        return {"id": d["id"], "key": d["project"], "title": d["title"], "members": members, "status": d["status"],
+                "owner": kz.get(d["owner"]), "author": kz.get(d["author"]), "version": d["version"],
+                "goal": pay["goal"], "scope": pay["scope"], "phases": pay["phases"], "ai_act": pay.get("ai_act", ""),
+                "reviews": revs,
+                "ok": sorted(oks), "missing": [m for m in members if m not in oks and m != kz.get(d["owner"])],
+                "updated": d["updated"]}
+
+    def draft(self, caller, draft_id: Any, action: str, text: str = "") -> str:
+        d = self._draft(draft_id)
+        v = self.draft_view(d)
+        if caller.kz not in v["members"]:
+            raise Refused("Diesen Entwurf sehen nur die Beteiligten.")
+        action = _clip(action, 10)
+        if action == "read":
+            lines = [f"Konzept D{v['id']} (Version {v['version']}, {v['status']}) für {v['key']} „{v['title']}“. "
+                     f"Verantwortlich: {v['owner']}. Beteiligt: {', '.join(v['members'])}.", f"Ziel: {v['goal']}"]
+            if v["scope"]:
+                lines.append(f"Abgrenzung: {v['scope']}")
+            for n, ph in enumerate(v["phases"], 1):
+                lines.append(f"Phase {n}: {ph['name']}")
+                lines += [f"- {st['text']}" + (f" (fertig, wenn: {st['done_when']})" if st["done_when"] else "")
+                          + (f" [{st['who']}]" if st["who"] else "") for st in ph["steps"]]
+            lines += [f"Durchsicht: {r['kz']} " + ("passt" if r["kind"] == "ok" else f"Kommentar: {r['text']}")
+                      + ("" if r["current"] else " (frühere Version)") for r in v["reviews"]]
+            if v["missing"]:
+                lines.append("Noch keine Antwort von: " + ", ".join(v["missing"]) + ".")
+            return "\n".join(lines)
+        if d["status"] != "draft":
+            raise Refused(f"Der Entwurf ist schon {'freigegeben' if d['status'] == 'released' else 'verworfen'}.")
+        notify = lambda msg, to: [self.store.add_message(caller.person_id, self._person(k)["id"], msg)
+                                  for k in to if k != caller.kz and self._person(k)]
+        if action in ("ok", "comment"):
+            text = _clip(text, 400)
+            if action == "comment" and not text:
+                raise Refused("comment braucht den Text.")
+            if text:
+                self._guard(caller.person_id, "draft.guard", [text])
+            self.store.add_review(d["id"], caller.person_id, d["version"], action, text)
+            notify(f"Zu Konzept D{d['id']} „{d['title']}“: " + ("passt." if action == "ok" else f"Kommentar: {text}"),
+                   {v["owner"], v["author"]})
+            return "Notiert. " + ("Verantwortlich und Autor erfahren es." if action == "ok" else
+                                  "Der Autor kann den Entwurf mit plan und draft_id überarbeiten.")
+        if action == "discard":
+            if caller.person_id not in (d["owner"], d["author"]):
+                raise Refused("Verwerfen können nur Autor oder Verantwortliche.")
+            self.store.set_draft_status(d["id"], "draft", "discarded")
+            notify(f"Konzept D{d['id']} „{d['title']}“ wurde verworfen.", v["members"])
+            return f"Konzept D{d['id']} verworfen."
+        if action != "release":
+            raise Refused("action ist read, ok, comment, release oder discard.")
+        if caller.person_id != d["owner"]:
+            raise Refused(f"Freigeben kann nur die verantwortliche Person ({v['owner']}).")
+        return self._release(caller, d, v)
+
+    def _release(self, caller, d, v) -> str:
+        folder, slug = v["key"].split("/", 1)
+        plan = {"title": v["title"], "members": v["members"], "owner": v["owner"], "author": v["author"],
+                "goal": v["goal"], "scope": v["scope"], "draft": v["id"], "ai_act": v["ai_act"],
+                "phases": [{"name": ph["name"], "steps": [{**st, "want": st["who"],
+                                                           "who": st["who"] if st["who"] == v["owner"] else ""}
+                                                          for st in ph["steps"]]} for ph in v["phases"]]}
+        if self.repo is None:
+            raise Refused("Die Projektablage ist nicht eingerichtet.")
+        with self._git:
+            try:
+                self.repo.ensure()
+                r = self.repo.write_plan(folder, slug, lambda old: roadmap.render_plan(plan, self.today(), old),
+                                         caller.kz, f"{self.instance}-plan-{d['id']}")
+            except (GitError, OSError):
+                r = {"ok": False, "error": "sync_failed"}
+        if not r.get("ok"):
+            if r.get("error") == "not_blank":
+                raise Refused(f"{v['key']} hat inzwischen Aufgaben. Der Plan wurde nicht geschrieben.")
+            raise Refused("Die Roadmap ist gerade nicht erreichbar. Bitte gleich noch einmal freigeben.")
+        if not self.store.set_draft_status(d["id"], "draft", "released"):
+            return f"Konzept D{d['id']} war schon freigegeben."
+        self.store.audit(f"person:{caller.person_id}", "draft.release", v["key"], "ok")
+        sent = 0
+        for st in r.get("steps", []):
+            to = self._person(st.get("want")) if st.get("want") else None
+            if to is not None and to["kz"] != caller.kz:  # Aufgabe für jemand anderen: Vorschlag mit Annahme
+                self.store.add_proposal(caller.person_id, to["id"], v["key"], st["text"], st["done_when"],
+                                        "", via="claude", ref=st["ref"])
+                sent += 1
+        for kz in v["members"]:
+            p = self._person(kz)
+            if p and kz != caller.kz:
+                self.store.add_message(caller.person_id, p["id"], f"Konzept D{d['id']} ist freigegeben. "
+                                       f"Die Roadmap steht in {v['key']}.")
+        self.snapshot(force=True)
+        n = sum(len(ph["steps"]) for ph in v["phases"])
+        return (f"Freigegeben. {v['key']} steht mit {n} Schritten in {len(v['phases'])} Phasen in der Roadmap."
+                + (f" {sent} {'Vorschlag' if sent == 1 else 'Vorschläge'} an Beteiligte verschickt." if sent else ""))
+
+    def _not_asked(self, key: str, t, caller) -> None:
+        """Liegt die Aufgabe als offener Vorschlag bei jemand anderem, fängt niemand sonst sie an."""
+        r = self.store._one("SELECT to_person FROM proposals WHERE project = ? AND ref = ? AND status = 'open'",
+                            (key, t["ref"]))
+        if r is not None and r["to_person"] != caller.person_id:
+            raise Refused(f"„{_clip(t['text'], 80)}“ liegt als Vorschlag bei {self.store.person(r['to_person'])['name']}. "
+                          "Nicht doppelt anfangen.")
+
+    def _create_project(self, caller, title: str, ai_act: str = "") -> str:
+        title = _clip(title, 80)
+        self._guard(caller.person_id, "project.guard", [title])
+        slug = _slug(title)
+        if not slug:
+            raise Refused("Der Projekttitel ergibt keinen gültigen Ordnernamen.")
+        if self.repo is None:
+            raise Refused("Die Projektablage ist nicht eingerichtet.")
+        event_id = self.store.add_event(caller.person_id, None, "project", f"{caller.kz}/{slug}", {"title": title})
+        with self._git:
+            try:
+                self.repo.ensure()
+                r = self.repo.create_project(caller.kz, slug, title, caller.kz, self.today(),
+                                             f"{self.instance}-{event_id}", ai_act)
+            except (GitError, OSError):
+                r = {"ok": False, "error": "sync_failed"}
+        ok = bool(r.get("ok")) or r.get("error") == "exists"
+        self.store.set_event(event_id, "applied" if ok else "rejected", r)
+        if not ok:
+            raise Refused("Das Projekt konnte nicht angelegt werden. Bitte später erneut versuchen.")
+        self.snapshot(force=True)
+        return f"{caller.kz}/{slug}"
+
+    # -- respond, tell ----------------------------------------------------------
+
+    def respond(self, caller, proposal_id: Any, accept: bool, reason: str = "") -> str:
+        try:
+            pid = int(str(proposal_id).lstrip("Pp"))
+        except ValueError:
+            raise Refused("Die Nummer des Vorschlags fehlt.") from None
+        p = self.store.proposal(pid)
+        if p is None or p["to_person"] != caller.person_id:
+            raise Refused("Diesen Vorschlag gibt es für " + caller.name + " nicht.")
+        if p["status"] != "open":
+            raise Refused("Dieser Vorschlag ist schon beantwortet.")
+        reason = _clip(reason, 300)
+        if reason:
+            self._guard(caller.person_id, "respond.guard", [reason])
+        if not self.store.answer_proposal(pid, caller.person_id, "accepted" if accept else "declined", reason):
+            raise Refused("Dieser Vorschlag ist schon beantwortet.")
+        giver = self.store.person(p["from_person"])
+        self.store.audit(f"person:{caller.person_id}", "proposal.answer", f"proposal:{pid}",
+                         "accepted" if accept else "declined")
+        if not accept:
+            return f"Vorschlag P{pid} abgelehnt. {giver['name']} erfährt es bei der nächsten Eingabe."
+        text = p["task"] + (f" Fertig, wenn: {p['done_when']}" if p["done_when"] else "")
+        new = [{"op": "open", "text": _clip(text, 300), "assignee": caller.kz, "by": giver["kz"], "via": p["via"]}]
+        # Vorschlag aus einem freigegebenen Plan: die Zeile steht schon, nur die Person kommt dazu
+        ops = [{"op": "update", "id": p["ref"], "assignee": caller.kz}] if p["ref"] else new
+        event_id = self.store.add_event(caller.person_id, None, "accept", p["project"],
+                                        {"proposal": pid, "ops": ops, "summary": f"Aufgabe von {giver['kz']} angenommen"})
+        r = self._apply(event_id, caller.kz, p["project"], ops, f"Aufgabe von {giver['kz']} angenommen")
+        if p["ref"] and r.get("ok") and not all(x.get("ok") for x in r.get("results", [])):
+            event_id = self.store.add_event(caller.person_id, None, "accept", p["project"],  # Zeile weg: neu anlegen
+                                            {"proposal": pid, "ops": new, "summary": f"Aufgabe von {giver['kz']} angenommen"})
+            r = self._apply(event_id, caller.kz, p["project"], new, f"Aufgabe von {giver['kz']} angenommen")
+        if r.get("ok"):
+            tid = next((x.get("id") for x in r.get("results", []) if x.get("ok")), "")
+            return (f"Vorschlag P{pid} angenommen. Die Aufgabe steht als {tid} in {p['project']}."
+                    + (f" Ort: {p['where_text']}." if p["where_text"] else ""))
+        return f"Vorschlag P{pid} angenommen. Der Eintrag in die Roadmap folgt, sobald sie erreichbar ist."
+
+    def tell(self, caller, person: Any, text: Any, location: Any = "") -> str:
+        to = self._person(person)
+        if to is None:
+            raise Refused("Diese Person ist im Team nicht bekannt. Bekannt sind: " + self._people_line() + ".")
+        text = _clip(text, 2000)
+        if not text:
+            raise Refused("Die Nachricht ist leer.")
+        location = _clip(location, 300)
+        self._guard(caller.person_id, "tell.guard", [text, location], max_len=2000)
+        self._require_location(text, location)
+        if location:
+            text = f"{text} Ablageort: {location}"
+        self.store.add_message(caller.person_id, to["id"], text)
+        return f"Nachricht an {to['name']} gespeichert. Sie kommt bei der nächsten Eingabe dort an."
+
+    # -- Lesen ----------------------------------------------------------------
+
+    def status(self, caller, scope: str = "me") -> dict[str, Any]:
+        scope = _clip(scope, 140) or "me"
+        snap = self.snapshot()
+        names = {p["id"]: p for p in self.store.persons()}
+        if scope == "me":
+            return {
+                "me": {"kz": caller.kz, "name": caller.name, "role": caller.role},
+                "tasks": [{"ref": t["ref"], "text": t["text"], "project": p["key"], "by": t["by"], "via": t["via"], "due": t["due"]}
+                          for p in snap["projects"] for t in p["tasks"] if not t["done"] and t["assignee"] == caller.kz],
+                "proposals_for_me": [self._proposal_view(r, names) for r in self.store.proposals_for(caller.person_id)],
+                "proposals_from_me": [self._proposal_view(r, names) for r in self.store.proposals_from(caller.person_id)],
+                "stale": bool(snap.get("stale")),
+            }
+        if scope == "team":
+            return {"people": self.people(caller), "stale": bool(snap.get("stale"))}
+        if scope.startswith("project:"):
+            p = self._project(scope[8:].strip())
+            if p is None:
+                raise Refused("Dieses Projekt gibt es nicht.")
+            owner = self._owner(p)
+            if owner is not None and owner != caller.kz and p["key"] not in self.store.shared_keys():
+                raise Refused("Dieses Projekt ist nicht für das Team freigegeben.")
+            return {"key": p["key"], "title": p["title"], "status": p["frontmatter"].get("status", ""),
+                    "members": p["frontmatter"].get("mitglieder", []), "goal": p["goal"], "stand": p["stand"],
+                    "open": [{"ref": t["ref"], "text": t["text"], "assignee": t["assignee"], "by": t["by"], "via": t["via"],
+                              "due": t["due"]} for t in p["tasks"] if not t["done"]][:60],
+                    "decisions": p["decisions"][:5], "changed": p["changed"]}
+        if scope == "leitstand":
+            person = self.store.person(caller.person_id)
+            if person is None or not person["leitstand"]:
+                raise Refused("Die Leitstand-Einrichtung ist für dich nicht freigeschaltet.")
+            # Nur Projekte, in denen die Person Mitglied ist: eigene und Teamprojekte. Eigene Projekte anderer nie,
+            # auch nicht freigegebene (der Leitstand zeigt die eigene Arbeit).
+            return {"firm": self.config.firm_name, "stale": bool(snap.get("stale")), "projects": [
+                {"key": p["key"], "slug": p["slug"], "title": p["title"] or p["slug"],
+                 "roadmap": f"projekte/{p['key']}/roadmap.md", "team": self._owner(p) is None,
+                 "status": p["frontmatter"].get("status", ""), "changed": p["changed"]}
+                for p in snap["projects"] if self._mine(caller.kz, p)]}
+        raise Refused("scope ist me, team, leitstand oder project:<Schlüssel>.")
+
+    @staticmethod
+    def _phases(tasks) -> list[dict[str, Any]]:
+        """Phasen in Reihenfolge, mit offenen und erledigten Aufgaben. Aufgaben ohne Phase zählen nicht."""
+        out: dict[str, dict[str, Any]] = {}
+        for t in tasks:
+            if t.get("phase"):
+                ph = out.setdefault(t["phase"], {"name": t["phase"], "open": 0, "done": 0})
+                ph["done" if t["done"] else "open"] += 1
+        return list(out.values())
+
+    def signals(self) -> dict[str, dict[str, Any]]:
+        """Je Kürzel: letztes Signal aus Claude, Sitzungen und Sitzungen mit Bericht (14 Tage), letzte Änderung in git."""
+        since = (datetime.fromisoformat(self.today()) - timedelta(days=14)).date().isoformat()
+        kz = {p["id"]: p["kz"] for p in self.store.persons()}
+        out: dict[str, dict[str, Any]] = {}
+        for r in self.store._all("SELECT person_id, MAX(last_seen) AS seen, SUM(last_seen >= ?) AS n, "
+                                 "SUM(last_seen >= ? AND last_report IS NOT NULL) AS rep FROM sessions "
+                                 "WHERE private = 0 GROUP BY person_id", (since, since)):
+            out.setdefault(kz.get(r["person_id"], "?"), {}).update(
+                claude_seen=r["seen"], sessions_14d=r["n"] or 0, reported_14d=r["rep"] or 0)
+        try:
+            lines = [] if self.repo is None else self.repo.git(
+                "log", "-n", "400", "--format=%an%x09%ae%x09%aI%x09%s", "HEAD", "--", "projekte", check=False).splitlines()
+        except Exception:  # ponytail: ohne git fehlt nur diese Zeile
+            lines = []
+        for z in lines:  # neueste zuerst: der erste Treffer je Person ist die letzte Änderung
+            an, ae, at, subj = (z.split("\t", 3) + [""] * 4)[:4]
+            k = self._commit_who({"author": an, "email": ae, "at": at, "subject": subj}).get("kz")
+            if k:
+                out.setdefault(k, {}).setdefault("git_seen", at)
+        for c in self._direct(datetime.fromisoformat(since).replace(tzinfo=UTC)):
+            if c["kz"]:
+                o = out.setdefault(c["kz"], {})
+                o["direct_14d"] = o.get("direct_14d", 0) + 1
+        return out
+
+    def connections(self) -> dict[str, dict[str, Any]]:
+        """Je Kürzel: ist Claude angebunden, und kommt aus Claude Code etwas an?
+        Quelle sind die Anmeldungen je Programm (OAuth) und die Meldungen der Hooks (pulse, Tabelle sessions).
+        level: ok = Plugin verbunden und Sitzung in 7 Tagen, silent = Plugin verbunden, aber keine Sitzung,
+        app = nur die Claude-App (Chat ohne Hooks), expired = Anmeldung abgelaufen, none = nie verbunden."""
+        now, week = iso(utcnow()), iso(utcnow() - timedelta(days=7))
+        kz = {p["id"]: p["kz"] for p in self.store.persons()}
+        out: dict[str, dict[str, Any]] = {}
+        # ponytail: „zuletzt“ ist die letzte Token-Erneuerung, also auf etwa eine Stunde genau
+        for r in self.store._all("SELECT t.person_id, c.info, MAX(t.created) AS last, "
+                                 "MAX(t.kind = 'refresh' AND t.revoked_at IS NULL AND t.expires > ?) AS ok "
+                                 "FROM oauth_tokens t JOIN oauth_clients c ON c.client_id = t.client_id "
+                                 "GROUP BY t.person_id, t.client_id", (now,)):
+            try:
+                name = json.loads(r["info"]).get("client_name") or ""
+            except (TypeError, ValueError):
+                name = ""
+            k = "code" if name.startswith("Claude Code") else "app"
+            o = out.setdefault(kz.get(r["person_id"], "?"), {"code_at": None, "app_at": None, "code_ok": False,
+                                                              "app_ok": False, "pulse_at": None})
+            o[k + "_at"] = max(o[k + "_at"] or "", r["last"])
+            o[k + "_ok"] = o[k + "_ok"] or bool(r["ok"])
+        for r in self.store._all("SELECT person_id, MAX(last_seen) AS seen FROM sessions WHERE private = 0 GROUP BY person_id"):
+            out.setdefault(kz.get(r["person_id"], "?"), {"code_at": None, "app_at": None, "code_ok": False,
+                                                         "app_ok": False})["pulse_at"] = r["seen"]
+        for o in out.values():
+            o["level"] = ("ok" if (o.get("pulse_at") or "") >= week else "silent") if o["code_ok"] else \
+                "app" if o["app_ok"] else "expired" if (o["code_at"] or o["app_at"]) else "none"
+        return out
+
+    # Verwaltung: dieselben Wege für Web-Seite (Cookie + CSRF) und Werkzeug admin (OAuth, Artefakt-Seite).
+
+    def admin_people(self) -> list[dict[str, Any]]:
+        sig, link, people = self.signals(), self.connections(), []
+        for p in self.store._all("SELECT * FROM persons ORDER BY active DESC, kz"):
+            devs = [d for d in self.store.devices(p["id"]) if d["revoked_at"] is None]
+            people.append({"kz": p["kz"], "name": p["name"], "role": p["role"], "active": bool(p["active"]),
+                           "scope": p["scope"] or self.config.scope, "devices": len(devs),
+                           "last_seen": max((d["last_seen"] for d in devs), default=None), **sig.get(p["kz"], {}),
+                           "link": link.get(p["kz"], {"level": "none"})})
+        return people
+
+    def admin_add_person(self, caller: Caller, kz: str, name: str) -> None:
+        kz, name = (kz or "").strip().upper(), (name or "").strip()[:80]
+        if not KZ_RE.match(kz) or not name:
+            raise Refused("Kürzel (2–4 Buchstaben) und Name sind nötig.")
+        if self.store.person_by_kz(kz) is not None:
+            raise Refused("Dieses Kürzel gibt es schon.")
+        pid = self.store.add_person(kz, name)
+        self.store.audit(f"person:{caller.person_id}", "person.add", f"person:{pid}", "ok")
+
+    def admin_invite(self, caller: Caller, kz: str) -> str:
+        person = self.store.person_by_kz(kz or "")
+        if person is None or not person["active"]:
+            raise Refused("Diese Person gibt es nicht.")
+        token = self.store.create_invite(person["id"])
+        self.store.audit(f"person:{caller.person_id}", "invite.create", f"person:{person['id']}", "ok")
+        return f"{self.config.base_url}/join/{token}"
+
+    def admin_set_active(self, caller: Caller, kz: str, active: bool) -> None:
+        person = self.store.person_by_kz(kz or "")
+        if person is None:
+            raise Refused("Diese Person gibt es nicht.")
+        if person["id"] == caller.person_id and not active:
+            raise Refused("Die eigene Person lässt sich nicht sperren.")
+        self.store.set_person_active(person["id"], active)
+        if not active:
+            for d in self.store.devices(person["id"]):
+                if d["revoked_at"] is None:
+                    self.store.revoke_device(d["id"])
+        self.store.audit(f"person:{caller.person_id}", "person.activate" if active else "person.deactivate",
+                         f"person:{person['id']}", "ok")
+
+    def diagnose(self, caller: Caller, text: Any) -> str:
+        """Fehlerbericht eines Rechners an die Admins (z. B. Windows-Probleme). Zeilenumbrüche bleiben erhalten."""
+        text = str(text or "").strip()[:20000]
+        if not text:
+            raise Refused("Der Bericht ist leer.")
+        if not self.store.hit(f"diagnose:{caller.person_id}", 20, 86400):
+            raise Refused("Heute sind schon 20 Berichte angekommen. Morgen wieder.")
+        self._guard(caller.person_id, "diagnose.guard", [text], max_len=20000)
+        self.store.add_diagnostic(caller.person_id, text)
+        self.store.audit(f"person:{caller.person_id}", "diagnose", None, "ok")
+        return "Der Bericht ist angekommen. Die Admins sehen ihn in der Verwaltung."
+
+    def admin(self, caller: Caller, action: str, kz: str = "", name: str = "", active: bool = True) -> dict[str, Any]:
+        """Werkzeug admin. Nur für die Rolle admin; jede Änderung landet im Protokoll."""
+        if caller.role != "admin":
+            raise Refused("Nur für Admins.")
+        if action == "add":
+            self.admin_add_person(caller, kz, name)
+        elif action == "invite":
+            return {"ok": True, "link": self.admin_invite(caller, kz)}
+        elif action == "active":
+            self.admin_set_active(caller, kz, active)
+        elif action == "diagnose":
+            return {"ok": True, "diagnostics": [dict(r) for r in self.store.diagnostics()]}
+        elif action != "overview":
+            raise Refused("action: overview, add, invite, active oder diagnose.")
+        return {"ok": True, "people": self.admin_people(), "pending": len(self.store.events("pending", 50)),
+                "join_hint": "Der Einladungslink gilt 7 Tage und einmal. Nach dem Anmelden führt die Seite durch die Einrichtung."}
+
+    def _notify_assignments(self) -> None:
+        """Teilt ein direkter Commit (nicht vom Server) einer anderen Person eine Aufgabe zu, erfährt sie das
+        einmal mit ihrer nächsten Eingabe. Server-Zuteilungen laufen über Vorschläge und melden sich selbst."""
+        try:
+            orig = self.repo.origins()
+        except Exception:  # ponytail: ohne Historie kein Hinweis, nie ein Fehler
+            return
+        cutoff = utcnow() - timedelta(days=2)  # ältere Zuteilungen sind schon bekannt
+        now = {(p["path"], re.sub(r"\s+", " ", t["text"]).strip()): (p, t)
+               for p in self._snap["projects"] for t in p["tasks"] if not t["done"] and t["assignee"]}
+        for k, h in orig.items():
+            tk = h.get("took")
+            if not tk or tk["subject"].startswith("dispatchd:") or k not in now:
+                continue
+            p, t = now[k]
+            try:
+                if t["assignee"] != tk["assignee"] or datetime.fromisoformat(tk["at"]) < cutoff:
+                    continue
+            except ValueError:
+                continue
+            giver, to = self._person(self._commit_who(tk).get("kz")), self._person(t["assignee"])
+            if giver is None or to is None or giver["id"] == to["id"]:
+                continue
+            msg = f"Hat dir direkt in der Roadmap {p['key']} zugeteilt: {t['ref']} „{_clip(t['text'], 200)}“."
+            if not self.store.has_message(to["id"], msg):
+                self.store.add_message(giver["id"], to["id"], msg)
+
+    def _direct(self, since: datetime) -> list[dict[str, Any]]:
+        """Roadmap-Commits seit since, die nicht vom Server kommen (Claude schreibt direkt), mit Kürzel."""
+        try:
+            lines = [] if self.repo is None else self.repo.git(
+                "log", f"--since={since.isoformat()}", "--format=@%x09%an%x09%ae%x09%aI%x09%s", "--name-only",
+                "HEAD", "--", "projekte/*/*/roadmap.md", check=False).splitlines()
+        except Exception:  # ponytail: ohne git zählt nur der Bericht
+            return []
+        out, cur = [], None
+        for z in lines:
+            if z.startswith("@\t"):
+                _, an, ae, at, subj = (z.split("\t", 4) + [""] * 5)[:5]
+                try:
+                    keep = not subj.startswith("dispatchd:") and datetime.fromisoformat(at) >= since
+                except ValueError:
+                    keep = False
+                cur = {**self._commit_who({"author": an, "email": ae, "at": at, "subject": subj}), "paths": []}
+                if keep:
+                    out.append(cur)
+            elif z.strip() and cur is not None:
+                cur["paths"].append(z.strip())
+        return out
+
+    def _who(self, c) -> dict[str, Any]:
+        """Wer hinter einem Commit steht, ohne Zeitpunkt (für den Zeitstrahl)."""
+        if not c:
+            return {}
+        try:
+            return {k: v for k, v in self._commit_who(c).items() if k != "at"}
+        except Exception:  # ponytail: ohne team.md fehlt nur der Name
+            return {}
+
+    def _hist(self, p, t) -> dict[str, Any]:
+        """Herkunft aus der git-Historie: made = wer die Aufgabe angelegt hat, took = wer die Zuständigkeit setzte."""
+        if self.repo is None:
+            return {}
+        try:
+            h = self.repo.origins().get((p["path"], re.sub(r"\s+", " ", t["text"]).strip()))
+        except Exception:  # ponytail: die Historie ist Zusatzwissen, nie ein Grund für einen Fehler
+            return {}
+        if not h:
+            return {}
+        out = {"made": self._commit_who(h["made"])}
+        tk = h["took"]
+        if tk and (tk["at"], tk["subject"]) != (h["made"]["at"], h["made"]["subject"]):
+            out["took"] = {**self._commit_who(tk), "assignee": tk["assignee"]}
+        return out
+
+    def _commit_who(self, c) -> dict[str, Any]:
+        """Commit -> Kürzel und Weg. Dispatchd-Commits nennen das Kürzel; alle anderen kommen aus einer
+        Claude-Sitzung (Stop-Hook) und werden über team.md (Spalte GitHub) zugeordnet."""
+        out = {"at": c["at"]}
+        if c["subject"].startswith("dispatchd: "):
+            kz, _, summary = c["subject"][11:].partition(" ")
+            word = summary.split(" ", 1)[0]
+            out.update(kz=kz, via="claude" if re.match(r"\d+ erledigt|(take|drop|retext|discard) ", summary) else "hand",
+                       how=word if word in ("start", "assign_me", "take") else "")
+            return out
+        m = re.match(r"\d+\+([^@]+)@users\.noreply\.github\.com$", c["email"])
+        gp = self._git_people()
+        kz = gp.get((m.group(1) if m else "").lower()) or gp.get(c["author"].lower())
+        out.update(kz=kz, via="claude", **({} if kz else {"name": c["author"]}))
+        return out
+
+    def _git_people(self) -> dict[str, str]:
+        """GitHub-Kennung (klein) -> Kürzel, aus der Tabelle in team.md der Projektablage."""
+        f = self.repo.path / "team.md"
+        try:
+            mt = f.stat().st_mtime
+        except OSError:
+            return {}
+        if getattr(self, "_gp", (None,))[0] != mt:
+            m = {}
+            for row in f.read_text(encoding="utf-8").splitlines():
+                c = [x.strip() for x in row.split("|")]
+                if len(c) > 5 and re.fullmatch(r"[A-Z]{2,3}", c[2]):
+                    for h in re.findall(r"([A-Za-z0-9][A-Za-z0-9-]*)(?:\s*\([^)]*\))?", c[4]):
+                        if h.lower() != "offen":
+                            m[h.lower()] = c[2]
+            self._gp = (mt, m)
+        return self._gp[1]
+
+    def _proposal_view(self, r, names) -> dict[str, Any]:
+        return {"id": r["id"], "from": names[r["from_person"]]["kz"] if r["from_person"] in names else "?",
+                "to": names[r["to_person"]]["kz"] if r["to_person"] in names else "?", "project": r["project"],
+                "task": r["task"], "done_when": r["done_when"], "where": r["where_text"], "status": r["status"],
+                "reason": r["reason"], "created": r["created"], "via": r["via"], "ref": r["ref"]}
+
+    def people(self, caller) -> list[dict[str, Any]]:
+        snap = self.snapshot()
+        week = (utcnow() - timedelta(days=7)).isoformat()
+        active = {s["person_id"] for s in self.store.active_sessions(utcnow() - timedelta(minutes=ACTIVE_MIN))}
+        view = self._view(caller)
+        link = self.connections()
+        out = []
+        for p in self.store.persons():
+            moved = [x for x in snap["projects"] if self._mine(p["kz"], x) and (x["changed"] or "") >= week
+                     and self._shown(x, view)]
+            see = self.config.presence == "team" or caller.role == "admin" or caller.person_id == p["id"]
+            out.append({
+                "kz": p["kz"], "name": p["name"],
+                "working_now": (p["id"] in active) if see else None,
+                "link": link.get(p["kz"], {}).get("level", "none"),  # nur die Stufe, keine Zeiten (Präsenz privat)
+                "projects": [{"key": x["key"], "title": x["title"] or x["slug"], "changed": x["changed"],
+                              "next": next((t["text"] for t in x["tasks"] if not t["done"]), None)}
+                             for x in moved[:6]],
+            })
+        return out
+
+    # -- Dashboard ------------------------------------------------------------
+
+    def _age(self, date: str | None) -> int | None:
+        try:
+            return (datetime.fromisoformat(self.today()) - datetime.fromisoformat(date)).days if date else None
+        except ValueError:
+            return None
+
+    def state(self, caller) -> dict[str, Any]:
+        """Alles, was das Dashboard zeigt. Dieselbe Quelle wie die Werkzeuge."""
+        snap = self.snapshot()
+        names = {p["id"]: p for p in self.store.persons()}
+        open_tasks = [(p, t) for p in snap["projects"] for t in p["tasks"] if not t["done"]]
+        view = self._view(caller)
+        shared, hidden = view
+        shown = {p["key"] for p in snap["projects"] if self._shown(p, view)}
+        # Projektliste: Teamprojekte, eigene (mit Schalter) und freigegebene der Kollegen; fremde private nicht.
+        listed = [p for p in snap["projects"] if self._owner(p) in (None, caller.kz) or p["key"] in shared]
+
+        def task(p, t):
+            h = self._hist(p, t)  # Alter: Datum in der Zeile, sonst der Commit, der die Aufgabe brachte
+            age = self._age(t["date"] or (h.get("made") or {}).get("at", "")[:10] or None)
+            return {"ref": t["ref"], "text": t["text"], "project": p["key"], "title": p["title"] or p["slug"],
+                    "assignee": t["assignee"], "by": t["by"], "via": t["via"], "due": t["due"], "doing": t["doing"],
+                    "age": age, **h}
+
+        titles = {p["key"]: (p["title"] or p["slug"]) for p in snap["projects"]}
+        chats = {r["project"]: self._chat_view(r, names) for r in self.store.chat_last()}
+        return {
+            "brand": self.config.brand_name, "web": self.config.base_url, "tz": self.config.tz, "today": self.today(),
+            "stale": bool(snap.get("stale")), "pending": len(self.store.events("pending", 50)),
+            "me": {"kz": caller.kz, "name": caller.name, "role": caller.role},
+            "for_me": {
+                "proposals": [self._proposal_view(r, names) for r in self.store.proposals_for(caller.person_id)],
+                "tasks": [task(p, t) for p, t in open_tasks if t["assignee"] == caller.kz],
+                "sent": [self._proposal_view(r, names) for r in self.store.proposals_from(caller.person_id, 10)],
+                "drafts": [x for x in (self.draft_view(d) for d in self.store.drafts()) if caller.kz in x["members"]],
+            },
+            "stuck": sorted((x for x in (task(p, t) for p, t in open_tasks if p["key"] in shown)
+                             if (x["age"] or 0) >= STUCK_DAYS), key=lambda x: -(x["age"] or 0))[:30],
+            "people": self.people(caller),
+            "timeline": [{**e, "key": f"{e['folder']}/{e['slug']}",
+                          "title": titles.get(f"{e['folder']}/{e['slug']}", e["slug"])} for e in snap["timeline"]
+                         if f"{e['folder']}/{e['slug']}" in shown][:200],
+            "projects": [{
+                "chat": chats.get(p["key"]),
+                "key": p["key"], "title": p["title"] or p["slug"], "status": p["frontmatter"].get("status", ""),
+                "members": sorted(set(p["frontmatter"].get("mitglieder", [])) | {x for x in p["folder"].split("-")
+                                                                                 if any(x == n["kz"] for n in names.values())}),
+                "goal": p["goal"], "stand": p["stand"], "open_n": p["open_n"], "done_n": p["done_n"],
+                "changed": p["changed"],
+                "open": [{"ref": t["ref"], "text": t["text"], "assignee": t["assignee"], "due": t["due"],
+                          "doing": t["doing"]} for t in p["tasks"] if not t["done"]][:8],
+                "decision": p["decisions"][0] if p["decisions"] else None,
+                "kind": "solo" if self._owner(p) else "team", "owner": self._owner(p),
+                "shared": p["key"] in shared, "hidden": p["key"] in hidden,
+            } for p in listed],
+        }
