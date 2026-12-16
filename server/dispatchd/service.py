@@ -25,6 +25,9 @@ from dispatchd.store import KZ_RE, Store, iso, utcnow
 REF = re.compile(r"^(?:t-[a-z0-9]{5}|h-[0-9a-f]{8})$")
 SESSION = re.compile(r"^[\w.:-]{1,128}$")
 SNAPSHOT_TTL = 60  # Sekunden
+LOOKUP_MIN = 10  # Sekunden: so oft darf eine Anfrage höchstens einen Abgleich außer der Reihe auslösen
+MAX_LIST = 40  # Einträge je Liste in einem Bericht
+MAX_REVIEWS = 20  # Antworten je Person und Entwurfsversion
 ACTIVE_MIN = 10  # „arbeitet gerade“
 STUCK_DAYS = 14
 RETRY = ("push_failed", "sync_failed", "no_repo")
@@ -52,7 +55,15 @@ class Refused(Exception):
 
 
 def _clip(text: Any, n: int) -> str:
-    return re.sub(r"\s+", " ", str(text or "")).strip()[:n]
+    # Steuerzeichen (NUL) und halbe Zeichen lehnt git ab: nie speichern
+    return re.sub(r"[\s\x00-\x1f\x7f]+", " ", str(text or "")).encode("utf-8", "ignore").decode().strip()[:n]
+
+
+def _date_ok(value: str) -> bool:
+    try:
+        return bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", value)) and bool(datetime.fromisoformat(value))
+    except ValueError:
+        return False
 
 
 def _ai_act(value: Any) -> str:
@@ -80,6 +91,7 @@ class Service:
         self.config = config
         self.repo = repo
         self._git = threading.Lock()  # der Klon gehört einem Schreiber zur Zeit
+        self._looked = -1e9
         self._snap: dict[str, Any] = {"at": -1e9, "projects": [], "timeline": [], "stale": repo is None}
         self.instance = hashlib.sha256(config.secret_key()).hexdigest()[:6]
 
@@ -207,6 +219,12 @@ class Service:
             self.retry_pending()
         return self._snap
 
+    def _look_again(self) -> None:
+        """Projekt nicht gefunden: vielleicht ist es neu. Für alle zusammen höchstens alle LOOKUP_MIN Sekunden."""
+        if time.monotonic() - self._looked >= LOOKUP_MIN:
+            self._looked = time.monotonic()
+            self.snapshot(force=True)
+
     def _mine(self, kz: str, project: dict[str, Any]) -> bool:
         return kz in project["folder"].split("-") or kz in project["frontmatter"].get("mitglieder", [])
 
@@ -265,7 +283,7 @@ class Service:
     def _open_project(self, caller, key: str) -> dict[str, Any]:
         p = self._project(_clip(key, 200))
         if p is None:
-            self.snapshot(force=True)
+            self._look_again()
             p = self._project(_clip(key, 200))
         if p is None or not self._visible(caller, p):
             raise Refused(tr("Dieses Projekt gibt es nicht oder es ist nicht für das Team freigegeben."))
@@ -449,7 +467,7 @@ class Service:
         }.get(_clip(action, 20))
         if ops is None:
             raise Refused(tr("Diese Aktion gibt es nicht."))
-        if action == "due" and value and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        if action == "due" and value and not _date_ok(value):
             raise Refused(tr("Das Datum hat nicht die Form JJJJ-MM-TT."))
         if action == "start" and len(ops) == 2:  # ein Commit, eine Zeile: beide Felder in einer Änderung
             ops = [{"op": "update", "id": t["ref"], "doing": True, "assignee": caller.kz}]
@@ -506,7 +524,7 @@ class Service:
         text, where, due = _clip(text, 300), _clip(where, 300), _clip(due, 20)
         if not text:
             raise Refused(tr("Das Feld ist leer."))
-        if due and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", due):
+        if due and not _date_ok(due):
             raise Refused(tr("Das Datum hat nicht die Form JJJJ-MM-TT."))
         self._guard(caller.person_id, "web.guard", [text] + ([where] if where else []))
         member = caller.kz in self._members(p)
@@ -550,6 +568,8 @@ class Service:
                     r = self.repo.apply_event(f"{self.instance}-{event_id}", kz, project, ops, self.today(), summary)
                 except (GitError, OSError):
                     r = {"ok": False, "error": "sync_failed"}
+                except ValueError:  # Text, den git nicht annimmt: ablehnen, sonst blockiert er die Warteschlange
+                    r = {"ok": False, "error": "bad_text"}
         if r.get("ok"):
             status = "applied"
             self._snap["at"] = -1e9  # nächster Lesezugriff holt den neuen Stand
@@ -783,7 +803,8 @@ class Service:
         since = datetime.fromisoformat(s["last_report"] or s["first_seen"])
         if utcnow() - since < timedelta(minutes=self.config.report_interval_min):
             return ""
-        if self.repo is not None:
+        if self.repo is not None and time.monotonic() - self._looked >= LOOKUP_MIN:
+            self._looked = time.monotonic()
             try:
                 with self._git:  # nur hier, nach der Frist: den neuesten Stand holen, sonst fehlt der direkte Commit
                     self.repo.sync()
@@ -829,6 +850,8 @@ class Service:
         if nothing:
             self.store.mark_report(sid)
             return tr("Notiert: nichts zu berichten.")
+        if any(len(x or []) > MAX_LIST for x in (done, opened, decisions, mentions)):
+            raise Refused(guard.message([{"rule": "too_many"}], self.config.lang))
         done = [_clip(x, 400) for x in (done or []) if _clip(x, 400)]
         opened = [_clip(x, 400) for x in (opened or []) if _clip(x, 400)]
         decisions = [_clip(x, 400) for x in (decisions or []) if _clip(x, 400)]
@@ -864,7 +887,7 @@ class Service:
             project = self._create_project(caller, new_project_title, ai_act)
             proj = self._project(project)
         if proj is None:
-            self.snapshot(force=True)
+            self._look_again()
             proj = self._project(project)
         if proj is not None and not self._visible(caller, proj):
             proj = None  # fremdes eigenes Projekt ohne Freigabe: wie nicht vorhanden, auch kein Hinweis darauf
@@ -874,6 +897,10 @@ class Service:
                              "new_project_title setzen. Im Zweifel einmal nachfragen, zu welchem Projekt die Arbeit "
                              "gehört.", name=caller.name, projects=", ".join(mine) or tr("noch keine")))
 
+        # Teamprojekt: nur Beteiligte schreiben. Ein freigegebenes eigenes Projekt nimmt Berichte von allen an.
+        if self._owner(proj) is None and caller.kz not in self._members(proj) and (
+                done or opened or decisions or stand or goal or any(x["id"] == caller.person_id for x in targets)):
+            raise Refused(tr("Nur Beteiligte schreiben in dieses Projekt. Für andere: report nur mit mention."))
         if explicit:
             self.store.set_session_project(sid, project, overwrite=True)
         by_ref = {t["ref"]: t for t in proj["tasks"]}
@@ -949,7 +976,10 @@ class Service:
         except PermissionError:
             raise Refused(tr("Diese session_id gehört zu einer anderen Person.")) from None
         project = _clip(project, 120) or (row["project"] if explicit else "") or ""
-        p = self._project(project) or (self.snapshot(force=True) and self._project(project))
+        p = self._project(project)
+        if p is None and project:
+            self._look_again()
+            p = self._project(project)
         if p is None:
             mine = [x["key"] for x in self.snapshot()["projects"] if self._mine(caller.kz, x)][:40]
             raise Refused(tr("Projekt fehlt oder ist unbekannt. Projekte von {name}: {projects}.",
@@ -1144,6 +1174,9 @@ class Service:
                 raise Refused(tr("comment braucht den Text."))
             if text:
                 self._guard(caller.person_id, "draft.guard", [text])
+            if sum(r["person_id"] == caller.person_id and r["version"] == d["version"]
+                   for r in self.store.reviews(d["id"])) >= MAX_REVIEWS:
+                raise Refused(guard.message([{"rule": "too_many"}], self.config.lang))
             self.store.add_review(d["id"], caller.person_id, d["version"], action, text)
             notify(tr("Zu Konzept D{id} „{title}“: passt.", id=d["id"], title=d["title"]) if action == "ok"
                    else tr("Zu Konzept D{id} „{title}“: Kommentar: {text}", id=d["id"], title=d["title"], text=text),

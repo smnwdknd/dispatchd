@@ -2,6 +2,7 @@
 import os
 import re
 import subprocess
+import threading
 from pathlib import Path
 
 from . import roadmap
@@ -14,6 +15,7 @@ TASK_DONE = re.compile(r"^\s*- \[[xX]\] (.+)$")
 TASK_OPEN = re.compile(r"^\s*- \[ \] (.+)$")
 DECISION = re.compile(r"^\s*- (\d{4}-\d{2}-\d{2}):\s*(.+)$")
 MAX_TRIES = 3
+MAX_HISTORY = 64_000_000  # Byte: mehr Roadmap-Historie liest origins() nicht
 # Hint lines of the project template, German and English; the clean-up removes them from a new project.
 TEMPLATE_HINTS = re.compile(r"^(Ein bis drei Sätze\.|Datum, was gilt jetzt\.|- \[ \] Nächster Schritt|"  # i18n: ok
                             r"- \d{4}-\d{2}-\d{2}: Entscheidung, Grund\.|"
@@ -26,7 +28,7 @@ class GitError(Exception):
 
 
 def _short(t: str, n: int = 200) -> str:
-    t = re.sub(r"\s+", " ", t).strip()
+    t = re.sub(r"[\s\x00-\x1f\x7f]+", " ", t).strip()
     return t if len(t) <= n else t[: n - 1].rstrip() + "…"
 
 
@@ -38,6 +40,8 @@ class Repo:
         self.before_push = None  # Test-Haken: callable(attempt), läuft vor jedem Push
         self._links_gone = False  # Links aus einem älteren Klon einmal je Start entfernen
         self._orig = None  # (HEAD, Herkunft) – einmal je Stand gerechnet
+        self._orig_lock = threading.Lock()
+        self._head = None  # HEAD, gemerkt bis zum nächsten sync: sonst ein git-Prozess je Aufgabe
 
     @property
     def ref(self) -> str:
@@ -50,10 +54,18 @@ class Repo:
             r = subprocess.run(["git", "-c", "core.symlinks=false", *args], cwd=cwd or self.path, env=env, capture_output=True,
                                text=True, encoding="utf-8", errors="replace", timeout=timeout)
         except subprocess.TimeoutExpired:
+            if cwd is None:
+                self._unlock()
             raise GitError(f"git {args[0]}: timeout") from None
         if check and r.returncode != 0:
             raise GitError(f"git {args[0]}: exit {r.returncode}")
         return r.stdout if r.returncode == 0 else ""
+
+    def _unlock(self) -> None:
+        """Sperrdateien eines abgebrochenen git entfernen, sonst scheitert jeder weitere Abgleich.
+        Nur nach einem Abbruch und beim Start: alle schreibenden Aufrufe laufen unter der Sperre des Dienstes."""
+        for f in (self.path / ".git").rglob("*.lock"):
+            f.unlink(missing_ok=True)
 
     # --- Klon ---
     def ensure(self) -> None:
@@ -67,6 +79,9 @@ class Repo:
         self.git("config", "user.email", "dispatchd@localhost")
 
     def sync(self) -> None:
+        self._head = None
+        if not self._links_gone:
+            self._unlock()
         self.git("fetch", "--quiet", "origin", self.branch, timeout=60)
         if not self._links_gone:
             for d, dirs, files in os.walk(self.path):
@@ -79,6 +94,7 @@ class Repo:
         self.git("checkout", "--quiet", "-B", self.branch, self.ref)
         self.git("reset", "--quiet", "--hard", self.ref)
         self.git("clean", "-fdq")
+        self._head = None
 
     # --- Lesen ---
     def projects(self) -> list[dict]:
@@ -180,13 +196,34 @@ class Repo:
     def origins(self) -> dict:
         """Herkunft jeder Aufgabe aus der git-Historie, Schlüssel (Pfad, Aufgabentext).
         made: der Commit, der die Zeile zuerst brachte. took: der Commit, der die heutige Zuständigkeit setzte."""
-        head = self.git("rev-parse", "HEAD", check=False).strip()
-        if self._orig and self._orig[0] == head:
+        with self._orig_lock:
+            if self._head is None:
+                self._head = self.git("rev-parse", "HEAD", check=False).strip()
+            if not self._orig or self._orig[0] != self._head:
+                self._orig = (self._head, self._read_origins(self._head))
             return self._orig[1]
+
+    def _lines(self, *args: str, timeout: int = 60):
+        """Ausgabe zeilenweise lesen, höchstens MAX_HISTORY Byte: die ganze Historie passt nicht in den Speicher."""
+        p = subprocess.Popen(["git", *args], cwd=self.path, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"})
+        stop = threading.Timer(timeout, p.kill)
+        stop.start()
+        try:
+            left = MAX_HISTORY
+            while left > 0 and (z := p.stdout.readline(left)):
+                left -= len(z)
+                yield z.decode("utf-8", "replace").rstrip("\r\n")
+        finally:
+            stop.cancel()
+            p.kill()
+            p.stdout.close()
+            p.wait()
+
+    def _read_origins(self, head: str) -> dict:
         made, took, commit, path = {}, {}, None, None
-        out = self.git("log", "--reverse", "--format=@%x09%an%x09%ae%x09%aI%x09%s", "-p", "--unified=0", "--no-color",
-                       "HEAD", "--", "projekte/*/*/roadmap.md", timeout=60, check=False)
-        for z in out.splitlines():
+        for z in self._lines("log", "--reverse", "--format=@%x09%an%x09%ae%x09%aI%x09%s", "-p", "--unified=0",
+                             "--no-color", head or "HEAD", "--", "projekte/*/*/roadmap.md"):
             if z.startswith("@\t"):
                 _, an, ae, at, subj = (z.split("\t", 4) + [""] * 5)[:5]
                 commit = {"author": an, "email": ae, "at": at, "subject": subj}
@@ -198,9 +235,7 @@ class Repo:
                 made.setdefault(k, commit)  # ponytail: geänderter Aufgabentext gilt als neue Zeile
                 if (a := meta["assignee"]) and (k not in took or took[k]["assignee"] != a):
                     took[k] = {**commit, "assignee": a}
-        res = {k: {"made": v, "took": took.get(k)} for k, v in made.items()}
-        self._orig = (head, res)
-        return res
+        return {k: {"made": v, "took": took.get(k)} for k, v in made.items()}
 
     # --- Schreiben ---
     def _seen(self, event_id: str) -> bool:

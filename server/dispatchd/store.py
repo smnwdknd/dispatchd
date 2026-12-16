@@ -286,6 +286,7 @@ class Store:
     def __init__(self, path: str | Path):
         self.path = str(path)
         self._lock = threading.RLock()
+        self._purged = 0  # Sekunde, in der hit() zuletzt alte Zähler gelöscht hat
         self.db = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
@@ -867,7 +868,9 @@ class Store:
         ts = int(utcnow().timestamp())
         window = ts - ts % window_s  # window start, epoch seconds
         with self.tx() as db:
-            db.execute("DELETE FROM rate WHERE window < ?", (ts - 86400,))
+            if ts - self._purged >= 60:  # die Suche liest die ganze Tabelle: höchstens einmal je Minute
+                self._purged = ts
+                db.execute("DELETE FROM rate WHERE window < ?", (ts - 86400,))
             count = db.execute(
                 "INSERT INTO rate (key, window, count) VALUES (?, ?, 1) "
                 "ON CONFLICT (key, window) DO UPDATE SET count = count + 1 RETURNING count",

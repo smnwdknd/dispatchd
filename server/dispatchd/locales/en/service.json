@@ -264,5 +264,6 @@
   "Nur für Admins.": "Admins only.",
   "action: overview, add, invite, active oder diagnose.": "action: overview, add, invite, active or diagnose.",
   "Der Einladungslink gilt 7 Tage und einmal. Nach dem Anmelden führt die Seite durch die Einrichtung.": "The invitation link is valid for 7 days and works once. After signing in, the page guides you through the setup.",
-  "Hat dir direkt in der Roadmap {key} zugeteilt: {ref} „{text}“.": "Assigned to you directly in the roadmap {key}: {ref} “{text}”."
+  "Hat dir direkt in der Roadmap {key} zugeteilt: {ref} „{text}“.": "Assigned to you directly in the roadmap {key}: {ref} “{text}”.",
+  "Nur Beteiligte schreiben in dieses Projekt. Für andere: report nur mit mention.": "Only members write to this project. For others: report with mention only."
 }

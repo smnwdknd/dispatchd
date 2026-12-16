@@ -53,9 +53,11 @@ class Dashboard:
         if admin and caller.role != "admin":
             self.store.audit(f"person:{caller.person_id}", "api.admin", request.url.path, "rejected:role")
             return JSONResponse({"error": "forbidden"}, 403)
-        body = await request.body()
-        if len(body) > MAX_JSON:
-            return JSONResponse({"error": "too_large"}, 413)
+        body = b""
+        async for part in request.stream():  # beim Lesen begrenzen, nicht danach
+            body += part
+            if len(body) > MAX_JSON:
+                return JSONResponse({"error": "too_large"}, 413)
         try:
             data = json.loads(body or b"{}")
         except ValueError:

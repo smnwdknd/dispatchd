@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import secrets
 from html import escape
@@ -227,6 +228,23 @@ class OAuthProvider:
 # -- web pages -------------------------------------------------------------
 
 
+def rate_ip(ip: str) -> str:
+    """Schlüssel für die Zähler: bei IPv6 das /64-Netz, denn so viele Adressen hat jeder Anschluss allein."""
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip[:64]
+    if a.version == 4:
+        return str(a)
+    return str(a.ipv4_mapped or ipaddress.ip_network((int(a) >> 64 << 64, 64)).network_address)
+
+
+def is_claude(redirect: str) -> bool:
+    """Claude leitet an claude.ai oder claude.com weiter, Claude Code an den eigenen Rechner."""
+    host = urlsplit(redirect).hostname or ""
+    return host in LOOPBACK | {"claude.ai", "claude.com"} or host.endswith((".claude.ai", ".claude.com"))
+
+
 def client_ip(scope: Scope, trust_proxy: bool) -> str:
     if trust_proxy:
         for key, value in scope.get("headers", []):
@@ -373,17 +391,19 @@ class Web:
             return self._request_expired()
         client = await self.provider.get_client(row["client_id"])
         redirect = params["redirect_uri"]
+        known = is_claude(redirect)
         device = self.store.device_by_cookie(request.cookies.get(DEVICE_COOKIE))
         if device is None:
             return self._code_form(tx, request)
         brand = escape(self.config.brand_name)
         client_name = escape((client.client_name if client and client.client_name else tr("Unbekannte Anwendung"))[:80])
         response = self.page(
-            tr("Mit Claude verbinden"),
-            tr("<p><strong>{brand}</strong> mit Claude verbinden als <strong>{name}</strong> ({kz})?</p>"
+            tr("Mit Claude verbinden") if known else tr("Fremde Anwendung verbinden"),
+            ("" if known else tr("<p><strong>Achtung: Diese Anwendung ist nicht Claude.</strong> Nach dem Verbinden liest und ändert sie in Ihrem Namen Projekte und Aufgaben. Brechen Sie ab, wenn Sie die Anwendung nicht kennen.</p>"))
+            + tr("<p><strong>{brand}</strong> mit {app} verbinden als <strong>{name}</strong> ({kz})?</p>"
                "<p>Anwendung: {client}<br>Weiterleitung an: <strong>{host}</strong>"
                "</p><p>Verbinden Sie nur, wenn Sie die Verbindung gerade selbst in Claude gestartet haben.</p>",
-               brand=brand, name=escape(device['name']), kz=escape(device['kz']), client=client_name,
+               brand=brand, app="Claude" if known else tr("dieser Anwendung"), name=escape(device['name']), kz=escape(device['kz']), client=client_name,
                host=escape(urlsplit(redirect).netloc))
             + '<form method="post" action="/consent">'
             f'<input type="hidden" name="tx" value="{escape(tx)}">'
@@ -447,7 +467,7 @@ class Web:
         pre = request.cookies.get(PRE_COOKIE, "")
         if not pre or not self.csrf_ok(form.get("csrf"), "code", f"{tx}|{pre}"):
             return self._code_form(tx, request, tr("Das Formular ist ungültig. Bitte erneut versuchen."), 403)
-        ip = client_ip(request.scope, self.config.trust_proxy)
+        ip = rate_ip(client_ip(request.scope, self.config.trust_proxy))
         if not (self.store.hit(f"linkcode:{ip}", LINK_CODE_TRIES_PER_IP, 600)
                 and self.store.hit("linkcode:*", LINK_CODE_TRIES_GLOBAL, 600)):
             return self.page(tr("Zu viele Versuche"), tr("<p>Bitte warten Sie einige Minuten.</p>"), 429)
@@ -518,7 +538,7 @@ class EdgeMiddleware:
             await self.app(scope, receive, send)
             return
         path, method = scope["path"], scope["method"]
-        ip = client_ip(scope, self.config.trust_proxy)
+        ip = rate_ip(client_ip(scope, self.config.trust_proxy))
         for prefix, limit in RATE_LIMITS:
             if path == prefix.rstrip("/") or path.startswith(prefix):
                 if not self.store.hit(f"{prefix}:{ip}", limit):

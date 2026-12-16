@@ -120,7 +120,7 @@ async def _call(mcp, tool, args):
         return SimpleNamespace(content=[SimpleNamespace(text=str(e))], is_error=True, structured_content=None)
 
 
-async def test_loop_report_proposal_accept_done(env):
+async def test_loop_report_proposal_accept_done(env, monkeypatch):
     # 1. Begrüßung nur beim ersten Mal
     hello = await call(env, env.sw, "pulse", {"session_id": "s1", "cwd": "/work/alpha"})
     assert "Clara Dahl" in hello and "CD/alpha" in hello and "AB Anni Test" in hello
@@ -173,6 +173,7 @@ async def test_loop_report_proposal_accept_done(env):
     git("-c", "user.name=sw-konto", "-c", "user.email=1+sw-konto@users.noreply.github.com", "commit", "-q",
         "-m", "sw-konto: Stand CD", cwd=work)
     git("push", "-q", "origin", "main", cwd=work)
+    monkeypatch.setattr("dispatchd.service.LOOKUP_MIN", 0)  # im Test vergehen zwischen zwei Prüfungen keine 10 Sekunden
     assert await call(env, env.sw, "stop_check", {"session_id": "s1"}) == ""
     assert env.store.session("s1")["last_report"] > iso(utcnow() - timedelta(minutes=1))
 

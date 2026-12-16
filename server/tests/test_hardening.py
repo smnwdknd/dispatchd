@@ -124,3 +124,102 @@ async def test_registration_has_a_global_limit(env, monkeypatch):
     await _register(env.http)
     r = await env.http.post("/register", json={"redirect_uris": [REDIRECT], "token_endpoint_auth_method": "none"})
     assert r.status_code == 400
+
+
+# --- Gegenprüfung vom 16.12.2026 ---
+
+def service(tmp_path, fill=lambda d: (d / "roadmap.md").write_text(BASE)):
+    from types import SimpleNamespace
+    from dispatchd.config import Config
+    from dispatchd.service import Service
+    from dispatchd.store import Store
+    (tmp_path / "g").mkdir()
+    repo = make(tmp_path / "g", fill)
+    store = Store(tmp_path / "t.db")
+    s = Service(store, Config.from_env({"DISPATCHD_DATA": str(tmp_path), "DISPATCHD_BASE_URL": BASE_URL, "DISPATCHD_DEV": "1"}), repo)
+    who = {}
+    for kz in ("AB", "CD", "EF"):
+        pid = store.add_person(kz, kz + " Test", "member")
+        who[kz] = SimpleNamespace(person_id=pid, kz=kz, name=kz + " Test", role="member", device_id=1)
+    return s, repo, who
+
+
+def team(d):
+    d = d.parent.parent / "AB-CD/t"
+    d.mkdir(parents=True)
+    (d / "roadmap.md").write_text("---\nmitglieder: [AB, CD]\n---\n" + BASE)
+
+
+def test_report_writes_only_for_members(tmp_path):
+    from dispatchd.service import Refused
+    s, repo, who = service(tmp_path, team)
+    with pytest.raises(Refused):
+        s.report(who["EF"], "s-ef", project="AB-CD/t", done=["t-aaaaa"])
+    s.report(who["CD"], "s-cd", project="AB-CD/t", done=["t-aaaaa"])
+    assert "[x] eins" in (repo.path / "projekte/AB-CD/t/roadmap.md").read_text()
+
+
+def test_report_list_limit(tmp_path):
+    from dispatchd.service import Refused
+    s, _, who = service(tmp_path, team)
+    with pytest.raises(Refused):
+        s.report(who["CD"], "s-cd", project="AB-CD/t", done=["t-aaaaa"] * 41)
+
+
+def test_unknown_project_syncs_once(tmp_path, monkeypatch):
+    from dispatchd.service import Refused
+    s, repo, who = service(tmp_path, team)
+    s.snapshot()
+    n, real = [], repo.sync
+    monkeypatch.setattr(repo, "sync", lambda: (n.append(1), real()))
+    for _ in range(5):
+        with pytest.raises(Refused):
+            s.task(who["CD"], "s-cd", "t-aaaaa", "take", project="AB-CD/gibtesnicht")
+        with pytest.raises(Refused):
+            s._open_project(who["CD"], "AB-CD/gibtesnicht")
+    assert len(n) == 1
+
+
+def test_origins_starts_git_once_per_state(tmp_path, monkeypatch):
+    repo = make(tmp_path, lambda d: (d / "roadmap.md").write_text(BASE))
+    assert repo.origins()[("projekte/AB/a/roadmap.md", "eins")]["made"]["author"] == "x"
+    monkeypatch.setattr(repo, "git", lambda *a, **k: pytest.fail("git je Aufruf"))
+    for _ in range(50):
+        repo.origins()
+
+
+def test_origins_reads_bounded(tmp_path, monkeypatch):
+    from dispatchd import kurator
+    monkeypatch.setattr(kurator, "MAX_HISTORY", 300)
+    assert isinstance(make(tmp_path, lambda d: (d / "roadmap.md").write_text(BASE + "- [ ] lang\n" * 5000)).origins(), dict)
+
+
+@pytest.mark.parametrize("value,ok", [("2026-12-16", True), ("2026-99-99", False), ("2026-02-30", False), ("", False)])
+def test_impossible_date(value, ok):
+    from dispatchd.service import _date_ok
+    assert _date_ok(value) is ok
+
+
+def test_nul_does_not_block_queue(tmp_path):
+    s, repo, who = service(tmp_path, team)
+    r = s._write(who["CD"], "AB-CD/t", [{"op": "open", "text": "a\x00b"}], "x\x00y")
+    assert r["ok"] and b"\x00" not in (repo.path / "projekte/AB-CD/t/roadmap.md").read_bytes()
+
+
+def test_title_and_status_are_short():
+    d = roadmap.parse("---\nstatus: " + "s" * 5000 + "\n---\n# " + "T" * 5000 + "\n")
+    assert len(d["title"]) <= 120 and len(d["frontmatter"]["status"]) <= 40
+
+
+def test_stale_lock_is_removed(tmp_path):
+    repo = make(tmp_path, lambda d: (d / "roadmap.md").write_text(BASE))
+    (repo.path / ".git/index.lock").touch()
+    Repo(str(repo.path), repo.remote).sync()  # Neustart des Dienstes
+    assert not (repo.path / ".git/index.lock").exists()
+
+
+def test_rate_key_and_claude_hosts():
+    assert auth.rate_ip("2001:db8:1:2:3::4") == auth.rate_ip("2001:db8:1:2:ffff::1") != auth.rate_ip("2001:db8:1:3::1")
+    assert auth.rate_ip("::ffff:192.0.2.1") == auth.rate_ip("192.0.2.1") == "192.0.2.1"
+    assert auth.is_claude("https://claude.ai/api/mcp/auth_callback") and auth.is_claude("http://localhost:1/x")
+    assert not auth.is_claude("https://claude.ai.example.com/x") and not auth.is_claude("https://notclaude.ai/x")

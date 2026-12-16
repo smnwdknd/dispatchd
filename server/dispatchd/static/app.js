@@ -182,7 +182,8 @@
     if (!key) return '';
     const rel = relDay(key);
     if (rel) return tr(rel);
-    return (short ? shortDay : longDay).format(new Date(key + 'T12:00:00Z'));
+    const d = parse(key + 'T12:00:00Z'); // ein ungültiges Datum aus einer Roadmap darf die Seite nicht leeren
+    return d ? (short ? shortDay : longDay).format(d) : key;
   }
   const weekdayOnly = dateFmt({ weekday: 'long' }, (p) => p.weekday);
   const dateOnly = dateFmt({ day: 'numeric', month: 'long', year: 'numeric' }, (p) => p.day + ' ' + p.month + ' ' + p.year);
@@ -1244,7 +1245,7 @@
     if (decs.length) {
       const ol = h('ol', { class: 'decisions' });
       for (const x of decs) ol.append(h('li', { class: 'decision', 'data-tone': 'info' },
-        h('time', { class: 'lbl dec-date', datetime: x.date, text: x.date ? dateShort.format(new Date(x.date + 'T12:00:00Z')) : '' }),
+        h('time', { class: 'lbl dec-date', datetime: x.date, text: x.date ? (parse(x.date + 'T12:00:00Z') ? dateShort.format(new Date(x.date + 'T12:00:00Z')) : x.date) : '' }),
         h('p', { class: 'dec-text', text: x.text })));
       v.append(block(tr('Entscheidungen'), ol, { id: 'b-dec', count: decs.length }));
     } else {

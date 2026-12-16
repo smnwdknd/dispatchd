@@ -141,7 +141,9 @@ def parse(text: str) -> dict:
         fm["status"] = EN_STATUS.get(str(fm.get("status", "")).lower(), fm.get("status", ""))
     fm["mitglieder"] = [s.strip() for s in str(fm.get("mitglieder", "")).strip("[]").split(",") if s.strip()]
     lines = rest.split("\n")
-    title = next((l[2:].strip() for l in lines if l.startswith("# ")), "")
+    # Titel und Status stehen in jeder Begrüßung: kurz halten, egal was im Repo steht
+    title = next((l[2:].strip() for l in lines if l.startswith("# ")), "")[:120]
+    fm["status"] = str(fm.get("status", ""))[:40]
     secs = _sections(lines)
 
     def para(*names):
@@ -183,7 +185,7 @@ def parse(text: str) -> dict:
 
 
 def _clean(text: str) -> str:
-    t = re.sub(r"\s+", " ", str(text or "")).strip()
+    t = re.sub(r"[\s\x00-\x1f\x7f]+", " ", str(text or "")).strip()
     t = t.replace("<!--", "").replace("-->", "")
     t = re.sub(r"\s*\^t-[a-z0-9]{5}$", "", t)
     t = re.sub(r"^(?:#+\s*|-\s*\[[ xX]?\]\s*)+", "", t)
