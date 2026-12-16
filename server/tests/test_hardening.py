@@ -223,3 +223,16 @@ def test_rate_key_and_claude_hosts():
     assert auth.rate_ip("::ffff:192.0.2.1") == auth.rate_ip("192.0.2.1") == "192.0.2.1"
     assert auth.is_claude("https://claude.ai/api/mcp/auth_callback") and auth.is_claude("http://localhost:1/x")
     assert not auth.is_claude("https://claude.ai.example.com/x") and not auth.is_claude("https://notclaude.ai/x")
+
+
+@pytest.mark.parametrize("redirect,warns", [(REDIRECT, False), ("https://claude.ai/api/mcp/auth_callback", False),
+                                            ("https://example.com/cb", True)])
+async def test_consent_page_names_foreign_applications(env, redirect, warns):  # noqa: F811
+    from urllib.parse import parse_qs, urlsplit
+    from test_auth import _authorize, _join
+    await _join(env)
+    client = await _register(env.http, redirect)
+    r = await _authorize(env.http, client, _pkce()[1], redirect)
+    page = await env.http.get("/consent", params={"tx": parse_qs(urlsplit(r.headers["location"]).query)["tx"][0]})
+    assert page.status_code == 200 and "Verbinden" in page.text
+    assert ("ist nicht Claude" in page.text) is warns and ("mit Claude verbinden als" in page.text) is not warns
