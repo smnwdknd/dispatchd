@@ -1,0 +1,97 @@
+{
+ "csrf": "demo-csrf",
+ "pending": 0,
+ "people": [
+  {
+   "kz": "AB",
+   "name": "Amara Brooks",
+   "role": "admin",
+   "active": true,
+   "scope": "firma",
+   "devices": 2,
+   "last_seen": "2026-11-12T12:21:00Z"
+  },
+  {
+   "kz": "CD",
+   "name": "Carlos Duarte",
+   "role": "member",
+   "active": true,
+   "scope": "all",
+   "devices": 1,
+   "last_seen": "2026-11-12T08:02:00Z"
+  },
+  {
+   "kz": "EF",
+   "name": "Elif Fraser",
+   "role": "member",
+   "active": true,
+   "scope": "all",
+   "devices": 0,
+   "last_seen": null
+  },
+  {
+   "kz": "ZZ",
+   "name": "Test Person",
+   "role": "member",
+   "active": false,
+   "scope": "all",
+   "devices": 0,
+   "last_seen": null
+  }
+ ],
+ "connect": {
+  "connector_url": "https://dispatchd.example.org/mcp",
+  "connector_name": "Dispatchd",
+  "managed_settings": {
+   "extraKnownMarketplaces": {
+    "dispatchd": {
+     "source": {
+      "source": "url",
+      "url": "https://dispatchd.example.org/plugin/marketplace.json"
+     },
+     "autoUpdate": true
+    }
+   },
+   "enabledPlugins": {
+    "dispatchd@dispatchd": true
+   }
+  }
+ },
+ "audit": [
+  {
+   "ts": "2026-11-12T12:12:35Z",
+   "actor": "person:2",
+   "action": "token.issue",
+   "target": "device:2",
+   "result": "ok"
+  },
+  {
+   "ts": "2026-11-12T12:12:34Z",
+   "actor": "person:2",
+   "action": "consent",
+   "target": "be1dfc4b",
+   "result": "granted"
+  },
+  {
+   "ts": "2026-11-12T11:55:51Z",
+   "actor": "person:2",
+   "action": "report",
+   "target": "AB/probe-eins",
+   "result": "ok"
+  },
+  {
+   "ts": "2026-11-12T11:41:13Z",
+   "actor": "person:1",
+   "action": "report.guard",
+   "target": null,
+   "result": "rejected:secret"
+  },
+  {
+   "ts": "2026-11-12T11:41:33Z",
+   "actor": "cli",
+   "action": "person.deactivate",
+   "target": "person:1",
+   "result": "ok"
+  }
+ ]
+}

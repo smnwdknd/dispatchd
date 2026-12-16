@@ -1,0 +1,469 @@
+{
+ "brand": "Dispatchd",
+ "tz": "Europe/Berlin",
+ "today": "2026-11-12",
+ "stale": false,
+ "pending": 0,
+ "csrf": "demo-csrf",
+ "me": {
+  "kz": "AB",
+  "name": "Amara Brooks",
+  "role": "admin"
+ },
+ "for_me": {
+  "proposals": [
+   {
+    "id": 12,
+    "from": "CD",
+    "to": "AB",
+    "project": "AB-CD/customer-portal",
+    "task": "Check the home screen with the new icons",
+    "done_when": "Feedback is recorded in the project",
+    "where": "AB-CD/customer-portal, home screen section",
+    "status": "open",
+    "reason": null,
+    "created": "2026-11-12T08:14:00Z"
+   },
+   {
+    "id": 14,
+    "from": "EF",
+    "to": "AB",
+    "project": "EF/support-plan",
+    "task": "Confirm next week’s schedule",
+    "done_when": "",
+    "where": "",
+    "status": "open",
+    "reason": null,
+    "created": "2026-11-12T10:40:00Z"
+   }
+  ],
+  "tasks": [
+   {
+    "ref": "t-k3x9a",
+    "text": "Set up backups with a restore test",
+    "project": "AB/team-sync",
+    "title": "Team sync",
+    "assignee": "AB",
+    "by": null,
+    "due": "2026-11-14",
+    "age": 2
+   },
+   {
+    "ref": "t-0qm2p",
+    "text": "File the test report for beta 3. Done when: The report is in the project folder",
+    "project": "AB-CD/beta-test",
+    "title": "Beta test",
+    "assignee": "AB",
+    "by": "CD",
+    "due": "2026-11-09",
+    "age": 9
+   },
+   {
+    "ref": "h-4be1c07a",
+    "text": "Get a hosting quote",
+    "project": "AB/test-environment",
+    "title": "Test environment",
+    "assignee": "AB",
+    "by": null,
+    "due": null,
+    "age": null
+   }
+  ],
+  "sent": [
+   {
+    "id": 11,
+    "from": "AB",
+    "to": "CD",
+    "project": "AB-CD/beta-test",
+    "task": "Bring the price list up to date",
+    "done_when": "The plan is in the project as a PDF",
+    "where": "",
+    "status": "accepted",
+    "reason": null,
+    "created": "2026-11-11T15:02:00Z"
+   },
+   {
+    "id": 9,
+    "from": "AB",
+    "to": "GH",
+    "project": "AB/test-environment",
+    "task": "Clarify the delivery date for the logo",
+    "done_when": "",
+    "where": "",
+    "status": "declined",
+    "reason": "I am tied up in the release until Friday",
+    "created": "2026-11-10T09:30:00Z"
+   },
+   {
+    "id": 13,
+    "from": "AB",
+    "to": "EF",
+    "project": "EF/support-plan",
+    "task": "Schedule two test customers for the beta",
+    "done_when": "",
+    "where": "",
+    "status": "open",
+    "reason": null,
+    "created": "2026-11-12T11:05:00Z"
+   }
+  ]
+ },
+ "stuck": [
+  {
+   "ref": "t-9zz1b",
+   "text": "Get the acceptance report signed",
+   "project": "CD/invoices",
+   "title": "Invoices",
+   "assignee": "CD",
+   "by": "AB",
+   "due": "2026-10-20",
+   "age": 31
+  },
+  {
+   "ref": "t-77aqc",
+   "text": "Update the help page",
+   "project": "GH/help-pages",
+   "title": "Help pages",
+   "assignee": "GH",
+   "by": null,
+   "due": null,
+   "age": 19
+  }
+ ],
+ "people": [
+  {
+   "kz": "AB",
+   "name": "Amara Brooks",
+   "working_now": true,
+   "projects": [
+    {
+     "key": "AB/team-sync",
+     "title": "Team sync",
+     "changed": "2026-11-12T12:20:00+01:00",
+     "next": "Set up backups with a restore test"
+    },
+    {
+     "key": "AB-CD/beta-test",
+     "title": "Beta test",
+     "changed": "2026-11-11T16:10:00+01:00",
+     "next": "File the test report for beta 3"
+    }
+   ]
+  },
+  {
+   "kz": "CD",
+   "name": "Carlos Duarte",
+   "working_now": false,
+   "projects": [
+    {
+     "key": "AB-CD/customer-portal",
+     "title": "Customer portal",
+     "changed": "2026-11-12T09:02:00+01:00",
+     "next": "Choose icons for the home screen"
+    }
+   ]
+  },
+  {
+   "kz": "EF",
+   "name": "Elif Fraser",
+   "working_now": false,
+   "projects": [
+    {
+     "key": "EF/support-plan",
+     "title": "Support plan",
+     "changed": "2026-11-10T14:45:00+01:00",
+     "next": "Plan support shifts"
+    }
+   ]
+  },
+  {
+   "kz": "GH",
+   "name": "Gita Hansen",
+   "working_now": false,
+   "projects": []
+  },
+  {
+   "kz": "IJ",
+   "name": "Ivan Jovanovic",
+   "working_now": false,
+   "projects": []
+  },
+  {
+   "kz": "KL",
+   "name": "Keiko Lindqvist",
+   "working_now": false,
+   "projects": []
+  }
+ ],
+ "timeline": [
+  {
+   "time": "2026-11-12T12:20:00+01:00",
+   "folder": "AB",
+   "slug": "team-sync",
+   "key": "AB/team-sync",
+   "title": "Team sync",
+   "kind": "decision",
+   "text": "The plugin gets its own address, because the same server would otherwise be listed twice",
+   "by_server": true
+  },
+  {
+   "time": "2026-11-12T12:20:00+01:00",
+   "folder": "AB",
+   "slug": "team-sync",
+   "key": "AB/team-sync",
+   "title": "Team sync",
+   "kind": "done",
+   "text": "The greeting shows up in a new session",
+   "by_server": true
+  },
+  {
+   "time": "2026-11-12T11:41:00+01:00",
+   "folder": "AB",
+   "slug": "team-sync",
+   "key": "AB/team-sync",
+   "title": "Team sync",
+   "kind": "new",
+   "text": "Set up backups with a restore test",
+   "by_server": true
+  },
+  {
+   "time": "2026-11-12T09:02:00+01:00",
+   "folder": "AB-CD",
+   "slug": "customer-portal",
+   "key": "AB-CD/customer-portal",
+   "title": "Customer portal",
+   "kind": "done",
+   "text": "Color scheme for the interface decided",
+   "by_server": false
+  },
+  {
+   "time": "2026-11-11T16:10:00+01:00",
+   "folder": "AB-CD",
+   "slug": "beta-test",
+   "key": "AB-CD/beta-test",
+   "title": "Beta test",
+   "kind": "new",
+   "text": "File the test report for beta 3",
+   "by_server": true
+  },
+  {
+   "time": "2026-11-11T15:02:00+01:00",
+   "folder": "AB-CD",
+   "slug": "beta-test",
+   "key": "AB-CD/beta-test",
+   "title": "Beta test",
+   "kind": "decision",
+   "text": "The load test keeps running until Friday",
+   "by_server": true
+  },
+  {
+   "time": "2026-11-10T14:45:00+01:00",
+   "folder": "EF",
+   "slug": "support-plan",
+   "key": "EF/support-plan",
+   "title": "Support plan",
+   "kind": "project_new",
+   "text": "Project created",
+   "by_server": true
+  },
+  {
+   "time": "2026-11-07T10:12:00+01:00",
+   "folder": "AB",
+   "slug": "test-environment",
+   "key": "AB/test-environment",
+   "title": "Test environment",
+   "kind": "done",
+   "text": "Sign-in built and tested",
+   "by_server": false
+  }
+ ],
+ "projects": [
+  {
+   "key": "AB/team-sync",
+   "title": "Team sync",
+   "status": "aktiv",
+   "members": [
+    "CD",
+    "AB"
+   ],
+   "goal": "Everyone works only with Claude. The project status builds itself along the way.",
+   "stand": "The instance runs with sample data. The loop has been checked in the desktop app.",
+   "open_n": 2,
+   "done_n": 14,
+   "changed": "2026-11-12T12:20:00+01:00",
+   "open": [
+    {
+     "ref": "t-k3x9a",
+     "text": "Set up backups with a restore test",
+     "assignee": "AB"
+    },
+    {
+     "ref": "t-a81kd",
+     "text": "Connect a second person",
+     "assignee": null
+    }
+   ],
+   "decision": {
+    "date": "2026-11-12",
+    "text": "The plugin gets its own address, because the same server would otherwise be listed twice"
+   }
+  },
+  {
+   "key": "AB-CD/customer-portal",
+   "title": "Customer portal",
+   "status": "aktiv",
+   "members": [
+    "CD",
+    "AB"
+   ],
+   "goal": "A customer portal that is clear without training.",
+   "stand": "Color scheme is set. Icons are in progress.",
+   "open_n": 1,
+   "done_n": 3,
+   "changed": "2026-11-12T09:02:00+01:00",
+   "open": [
+    {
+     "ref": "t-p0s2x",
+     "text": "Choose icons for the home screen",
+     "assignee": "CD"
+    }
+   ],
+   "decision": {
+    "date": "2026-11-05",
+    "text": "Large buttons instead of menus"
+   }
+  },
+  {
+   "key": "AB-CD/beta-test",
+   "title": "Beta test",
+   "status": "aktiv",
+   "members": [
+    "CD",
+    "AB"
+   ],
+   "goal": "A beta for new customers.",
+   "stand": "Load test is running.",
+   "open_n": 2,
+   "done_n": 8,
+   "changed": "2026-11-11T16:10:00+01:00",
+   "open": [
+    {
+     "ref": "t-0qm2p",
+     "text": "File the test report for beta 3",
+     "assignee": "AB"
+    },
+    {
+     "ref": "t-2bb7n",
+     "text": "Bring the price list up to date",
+     "assignee": "CD"
+    }
+   ],
+   "decision": {
+    "date": "2026-11-11",
+    "text": "The load test keeps running until Friday"
+   }
+  },
+  {
+   "key": "EF/support-plan",
+   "title": "Support plan",
+   "status": "aktiv",
+   "members": [
+    "EF"
+   ],
+   "goal": "Support shifts are visible to everyone.",
+   "stand": "Created.",
+   "open_n": 1,
+   "done_n": 0,
+   "changed": "2026-11-10T14:45:00+01:00",
+   "open": [
+    {
+     "ref": "t-l1c4e",
+     "text": "Plan support shifts",
+     "assignee": "EF"
+    }
+   ],
+   "decision": null
+  },
+  {
+   "key": "AB/test-environment",
+   "title": "Test environment",
+   "status": "aktiv",
+   "members": [
+    "AB"
+   ],
+   "goal": "A test environment for load tests.",
+   "stand": "Sign-in is done.",
+   "open_n": 1,
+   "done_n": 3,
+   "changed": "2026-11-07T10:12:00+01:00",
+   "open": [
+    {
+     "ref": "h-4be1c07a",
+     "text": "Get a hosting quote",
+     "assignee": "AB"
+    }
+   ],
+   "decision": {
+    "date": "2026-10-28",
+    "text": "Build in-house instead of buying, because the lead time is too long"
+   }
+  },
+  {
+   "key": "CD/invoices",
+   "title": "Invoices",
+   "status": "wartet",
+   "members": [
+    "CD"
+   ],
+   "goal": "Every invoice has a traceable number.",
+   "stand": "Waiting for acceptance.",
+   "open_n": 1,
+   "done_n": 3,
+   "changed": "2026-10-12T11:00:00+02:00",
+   "open": [
+    {
+     "ref": "t-9zz1b",
+     "text": "Get the acceptance report signed",
+     "assignee": "CD"
+    }
+   ],
+   "decision": null
+  },
+  {
+   "key": "GH/help-pages",
+   "title": "Help pages",
+   "status": "aktiv",
+   "members": [
+    "GH"
+   ],
+   "goal": "Up-to-date help pages for every feature.",
+   "stand": "",
+   "open_n": 1,
+   "done_n": 1,
+   "changed": "2026-10-24T09:30:00+02:00",
+   "open": [
+    {
+     "ref": "t-77aqc",
+     "text": "Update the help page",
+     "assignee": "GH"
+    }
+   ],
+   "decision": null
+  },
+  {
+   "key": "IJ/handbook",
+   "title": "Handbook",
+   "status": "ruhend",
+   "members": [
+    "IJ"
+   ],
+   "goal": "",
+   "stand": "",
+   "open_n": 0,
+   "done_n": 0,
+   "changed": null,
+   "open": [],
+   "decision": null
+  }
+ ]
+}

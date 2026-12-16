@@ -10,3 +10,7 @@ Bug reports, translations and small, focused pull requests are welcome. English 
 Use invented names and data in tests and screenshots. Never commit real roadmaps, names of customers, keys or tokens.
 
 By contributing you agree that your work is published under the MIT license of this project.
+
+## Languages
+
+German is the source text in the code, English lives in `server/dispatchd/locales/en/*.json` and `server/dispatchd/static/en.js`. A new text needs both. `tests/test_i18n.py` fails when an English text is missing.

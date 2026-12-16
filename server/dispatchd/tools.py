@@ -10,6 +10,7 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, Field
 
+from dispatchd.i18n import tr
 from dispatchd.service import Refused, Service
 
 
@@ -125,7 +126,7 @@ def register(mcp: MCPServer, service: Service, current_person) -> None:
         "Send a short message to a colleague. It arrives with their next prompt. If the message is about files "
         "(new, changed, needed), location is required: the folder path where they are stored, so the "
         "colleague's Claude can find them. To write or answer in a project chat (messages marked "
-        "'Projekt-Chat <key>'), set project to that key and leave person empty: all members get it."))
+        "'" + tr("Projekt-Chat") + " <key>'), set project to that key and leave person empty: all members get it."))
     async def tell(ctx: Context, text: str, person: str = "", location: str = "", project: str = "") -> str:
         if project:
             return await call(service.say, current_person(ctx), project, text, location)

@@ -37,7 +37,7 @@ Each person on your team works with their own Claude. Your session does not know
 
 Dispatchd closes that gap. Sessions report while you work, and the next session of a colleague starts with what is new.
 
-> **Status: early.** The web interface and the notices are in German so far. An English interface is the most wanted contribution.
+> **Status: early.** Dispatchd speaks English and German. Reports from other teams are very welcome.
 
 ## How it works
 
@@ -89,6 +89,7 @@ python3.12 -m venv .venv
 .venv/bin/pip install --require-hashes -r requirements.txt
 
 export DISPATCHD_DEV=1
+export DISPATCHD_LANG=en
 export DISPATCHD_BASE_URL=http://127.0.0.1:8790
 export DISPATCHD_DATA=./data
 export DISPATCHD_REPO_REMOTE="$PWD/data/demo-origin.git"
@@ -122,13 +123,39 @@ projekte/CD/my-project/roadmap.md        one person
 projekte/AB-CD/shared-project/roadmap.md several people, codes in alphabetical order
 ```
 
-Each person has a short code such as `CD`.
+Each person has a short code such as `CD`. A roadmap is plain Markdown:
+
+```markdown
+---
+project: Customer portal
+members: [AB, CD]
+status: active
+created: 2026-12-16
+---
+
+# Customer portal
+
+## Goal
+Customers see their orders without calling us.
+
+## Status
+2026-12-16: The beta runs with two customers.
+
+## Open
+- [ ] Fix the login on phones (@AB, by CD, via Claude, due 2026-12-24, 2026-12-16) ^t-a1b2c
+
+## Decisions
+- 2026-12-16: We keep SQLite. One server is enough for now.
+```
+
+The folder `projekte/`, the template folder `_vorlage` and the audience values of `ai-act` (`intern`, `kunde`, `oeffentlich`, `offen`) keep their German names in both languages.
 
 ## Configuration
 
 | Variable | Meaning | Default |
 |---|---|---|
 | `DISPATCHD_BASE_URL` | Public address of the instance, required | – |
+| `DISPATCHD_LANG` | `en` or `de`: language of the interface, notices and roadmaps | `de`, new installs with `install.sh`: `en` |
 | `DISPATCHD_DATA` | Folder for database, key and working copy | `./data` |
 | `DISPATCHD_REPO_REMOTE` | Git address of your projects | – |
 | `DISPATCHD_BRAND_NAME` | Name shown in the interface | `Dispatchd` |
@@ -155,7 +182,7 @@ cd server
 
 ## Contributing and security
 
-Good places to start: an English interface, a guide for other MCP clients, and tests of the installer on more Linux distributions.
+Good places to start: more languages, a guide for other MCP clients, and tests of the installer on more Linux distributions.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
 

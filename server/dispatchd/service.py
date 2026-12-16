@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 
 from dispatchd import guard, roadmap
 from dispatchd.config import Config
+from dispatchd.i18n import lang, tr, trn
 from dispatchd.kurator import GitError, Repo
 from dispatchd.store import KZ_RE, Store, iso, utcnow
 
@@ -27,10 +28,9 @@ SNAPSHOT_TTL = 60  # Sekunden
 ACTIVE_MIN = 10  # „arbeitet gerade“
 STUCK_DAYS = 14
 RETRY = ("push_failed", "sync_failed", "no_repo")
-VIA_WORD = {"claude": "per Claude", "hand": "per Hand"}
 # Wer einem Kollegen von Dateien erzählt, muss sagen, wo sie liegen: dessen Claude findet sie sonst nicht.
 FILE_WORDS = re.compile(
-    r"\b(?:dateien?|files?|pdfs?|zeichnung(?:en)?|dokument(?:e|en)?|fotos?|videos?|scans?|exporte?|anhang|anhänge"
+    r"\b(?:dateien?|files?|pdfs?|zeichnung(?:en)?|dokument(?:e|en)?|fotos?|videos?|scans?|exporte?|anhang|anhänge"  # i18n: ok
     r"|[\w-]+\.(?:pdf|docx?|xlsx?|pptx?|step|stp|stl|dxf|dwg|png|jpe?g|zip|csv|txt|md))\b", re.I)
 HAS_PATH = re.compile(r"[\w .-]+/[\w .-]+")
 
@@ -58,13 +58,18 @@ def _clip(text: Any, n: int) -> str:
 def _ai_act(value: Any) -> str:
     v = str(value or "").strip().lower()
     if v and v not in ("intern", "kunde", "oeffentlich", "offen"):
-        raise Refused("ai_act ist intern, kunde, oeffentlich oder offen.")
+        raise Refused(tr("ai_act ist intern, kunde, oeffentlich oder offen."))
     return v
+
+
+def _capfirst(text: str) -> str:
+    """Erster Buchstabe groß. Deutsch wie bisher (der Rest wird klein), Englisch lässt Namen und Wörter stehen."""
+    return text.capitalize() if lang() == "de" else text[:1].upper() + text[1:]
 
 
 def _slug(title: str) -> str:
     t = title.lower()
-    for a, b in (("ä", "ae"), ("ö", "oe"), ("ü", "ue"), ("ß", "ss")):
+    for a, b in (("ä", "ae"), ("ö", "oe"), ("ü", "ue"), ("ß", "ss")):  # i18n: ok
         t = t.replace(a, b)
     return re.sub(r"[^a-z0-9]+", "-", t).strip("-")[:60]
 
@@ -142,7 +147,7 @@ class Service:
     def _sid(self, session_id: Any) -> str:
         sid = str(session_id or "").strip()
         if not SESSION.match(sid):
-            raise Refused("session_id fehlt oder ist ungültig.")
+            raise Refused(tr("session_id fehlt oder ist ungültig."))
         return sid
 
     def _guard(self, person_id: int, action: str, texts: list[str], max_len: int = 300) -> None:
@@ -167,10 +172,13 @@ class Service:
     def _require_location(self, text: str, location: str) -> None:
         """Nennt ein Text an eine andere Person Dateien, muss der Ablageort dabeistehen."""
         if FILE_WORDS.search(text) and not (HAS_PATH.search(location) or HAS_PATH.search(text)):
-            hint = f" Üblich ist: {self.config.files_hint}." if self.config.files_hint else ""
-            raise Refused("Der Text nennt Dateien, aber keinen Ablageort. Gib den Ordnerpfad an, unter dem sie "
-                          "liegen (bei einer mention im Feld where, bei tell im Feld location)." + hint
-                          + " Kennst du den Ort nicht, frag nach.")
+            raise Refused(tr("Der Text nennt Dateien, aber keinen Ablageort. Gib den Ordnerpfad an, unter dem sie "
+                             "liegen (bei einer mention im Feld where, bei tell im Feld location).")
+                          + self._usual() + " " + tr("Kennst du den Ort nicht, frag nach."))
+
+    def _usual(self) -> str:
+        """Hinweis auf den üblichen Ablageort, mit führendem Leerzeichen, oder nichts."""
+        return " " + tr("Üblich ist: {hint}.", hint=self.config.files_hint) if self.config.files_hint else ""
 
     def _people_line(self) -> str:
         return ", ".join(f"{p['kz']} {p['name']}" for p in self.store.persons())
@@ -228,22 +236,22 @@ class Service:
     def share(self, caller, key: str, on: bool) -> str:
         p = self._project(_clip(key, 200))
         if p is None:
-            raise Refused("Dieses Projekt gibt es nicht.")
+            raise Refused(tr("Dieses Projekt gibt es nicht."))
         owner = self._owner(p)
         if owner is None:
-            raise Refused("Teamprojekte sieht das Team immer.")
+            raise Refused(tr("Teamprojekte sieht das Team immer."))
         if owner != caller.kz:
-            raise Refused("Nur der Eigentümer gibt ein eigenes Projekt frei.")
+            raise Refused(tr("Nur der Eigentümer gibt ein eigenes Projekt frei."))
         self.store.set_shared(p["key"], caller.person_id, on)
         self.store.audit(f"person:{caller.person_id}", "project.share", p["key"], "on" if on else "off")
-        return "Das Team sieht dieses Projekt jetzt." if on else "Das Projekt ist jetzt nur für dich sichtbar."
+        return tr("Das Team sieht dieses Projekt jetzt.") if on else tr("Das Projekt ist jetzt nur für dich sichtbar.")
 
     def hide(self, caller, key: str, on: bool) -> str:
         p = self._project(_clip(key, 200))
         if p is None:
-            raise Refused("Dieses Projekt gibt es nicht.")
+            raise Refused(tr("Dieses Projekt gibt es nicht."))
         self.store.set_hidden(caller.person_id, p["key"], on)
-        return "Ausgeblendet. Nur du siehst es nicht mehr." if on else "Wieder eingeblendet."
+        return tr("Ausgeblendet. Nur du siehst es nicht mehr.") if on else tr("Wieder eingeblendet.")
 
     # -- Arbeiten auf der Website ------------------------------------------------
     # Mitglieder ändern Aufgaben direkt. Alle anderen schicken einen Vorschlag.
@@ -260,7 +268,7 @@ class Service:
             self.snapshot(force=True)
             p = self._project(_clip(key, 200))
         if p is None or not self._visible(caller, p):
-            raise Refused("Dieses Projekt gibt es nicht oder es ist nicht für das Team freigegeben.")
+            raise Refused(tr("Dieses Projekt gibt es nicht oder es ist nicht für das Team freigegeben."))
         return p
 
     def _write(self, caller, project: str, ops: list[dict], summary: str) -> dict[str, Any]:
@@ -269,11 +277,11 @@ class Service:
         self.store.audit(f"person:{caller.person_id}", "web.write", project, "ok" if r.get("ok") else str(r.get("error")))
         if not r.get("ok"):
             if r.get("error") in RETRY:
-                raise Refused("Gespeichert. Die Roadmap ist gerade nicht erreichbar, der Eintrag folgt automatisch.")
-            raise Refused("Das ließ sich nicht in die Roadmap schreiben. Lade die Seite neu und versuch es noch einmal.")
+                raise Refused(tr("Gespeichert. Die Roadmap ist gerade nicht erreichbar, der Eintrag folgt automatisch."))
+            raise Refused(tr("Das ließ sich nicht in die Roadmap schreiben. Lade die Seite neu und versuch es noch einmal."))
         bad = [x for x in r.get("results", []) if not x.get("ok")]
         if bad:
-            raise Refused("Diese Aufgabe gibt es so nicht mehr. Lade die Seite neu.")
+            raise Refused(tr("Diese Aufgabe gibt es so nicht mehr. Lade die Seite neu."))
         return r
 
     def project_detail(self, caller, key: str) -> dict[str, Any]:
@@ -308,48 +316,51 @@ class Service:
         """Beitrag im Projekt-Chat. Die anderen Beteiligten bekommen ihn auch mit ihrer nächsten Eingabe."""
         p = self._open_project(caller, key)
         if caller.kz not in self._members(p):
-            raise Refused("Im Projekt-Chat schreiben nur die Beteiligten.")
+            raise Refused(tr("Im Projekt-Chat schreiben nur die Beteiligten."))
         text, location = _clip(text, 1000), _clip(location, 300)
         if not text:
-            raise Refused("Die Nachricht ist leer.")
+            raise Refused(tr("Die Nachricht ist leer."))
         self._guard(caller.person_id, "chat.guard", [text, location], max_len=1000)
         self._require_location(text, location)
         if location:
-            text = f"{text} Ablageort: {location}"
+            text = tr("{text} Ablageort: {location}", text=text, location=location)
         others = [x for x in self.store.persons() if x["kz"] in self._members(p) and x["id"] != caller.person_id]
-        note = f"(Projekt-Chat {p['key']}) {text}"
+        note = tr("(Projekt-Chat {key}) {text}", key=p["key"], text=text)
         self.store.add_chat(p["key"], caller.person_id, text, [(x["id"], note) for x in others])
         self.store.audit(f"person:{caller.person_id}", "chat.say", p["key"], "ok")
         names = ", ".join(x["name"] for x in others)
-        return f"Gesendet. Bei {names} erscheint es mit der nächsten Eingabe in Claude." if others else "Gespeichert."
+        return tr("Gesendet. Bei {names} erscheint es mit der nächsten Eingabe in Claude.", names=names) if others \
+            else tr("Gespeichert.")
 
     def hand_over(self, caller, key: str, ref: str, to: Any, where: Any = "") -> str:
         """Offene Aufgabe einer Person vorschlagen. Sie wechselt erst mit der Annahme, die Zeile bleibt dieselbe."""
         p = self._open_project(caller, key)
         if caller.kz not in self._members(p):
-            raise Refused("Nur Beteiligte geben Aufgaben weiter.")
+            raise Refused(tr("Nur Beteiligte geben Aufgaben weiter."))
         t = next((x for x in p["tasks"] if x["ref"] == _clip(ref, 20) and not x["done"]), None)
         if t is None:
-            raise Refused("Diese offene Aufgabe gibt es so nicht mehr. Lade die Seite neu.")
+            raise Refused(tr("Diese offene Aufgabe gibt es so nicht mehr. Lade die Seite neu."))
         target = self._person(to)
         if target is None:
-            raise Refused("Diese Person ist im Team nicht bekannt.")
+            raise Refused(tr("Diese Person ist im Team nicht bekannt."))
         if target["id"] == caller.person_id:
-            raise Refused("Für dich selbst gibt es „Übernehmen“.")
+            raise Refused(tr("Für dich selbst gibt es „Übernehmen“."))
         if t["assignee"] == target["kz"]:
-            raise Refused(f"Die Aufgabe liegt schon bei {target['name']}.")
+            raise Refused(tr("Die Aufgabe liegt schon bei {name}.", name=target["name"]))
         if t["assignee"] and t["assignee"] != caller.kz:
             owner = self._person(t["assignee"])
-            raise Refused(f"Die Aufgabe gehört {owner['name'] if owner else t['assignee']}. Frag zuerst dort nach.")
+            raise Refused(tr("Die Aufgabe gehört {name}. Frag zuerst dort nach.",
+                             name=owner["name"] if owner else t["assignee"]))
         if self.store._one("SELECT 1 FROM proposals WHERE project = ? AND ref = ? AND status = 'open'", (p["key"], t["ref"])):
-            raise Refused("Diese Aufgabe liegt schon als Vorschlag bei jemandem.")
+            raise Refused(tr("Diese Aufgabe liegt schon als Vorschlag bei jemandem."))
         where = _clip(where, 300)
         if where:
             self._guard(caller.person_id, "web.guard", [where])
         self._require_location(t["text"], where)
         pid = self.store.add_proposal(caller.person_id, target["id"], p["key"], _clip(t["text"], 300), "", where,
                                       via="hand", ref=t["ref"])
-        return f"Vorschlag P{pid} an {target['name']} gesendet. Die Aufgabe wechselt erst mit der Annahme."
+        return tr("Vorschlag P{pid} an {name} gesendet. Die Aufgabe wechselt erst mit der Annahme.",
+                  pid=pid, name=target["name"])
 
     def board(self, caller, action: str, project: str = "", ref: str = "", text: str = "", to: str = "",
               due: str = "", where: str = "") -> dict[str, Any]:
@@ -360,7 +371,7 @@ class Service:
         out: dict[str, Any] = {"ok": True}
         if action == "prompt":
             out["prompt"] = self.task_prompt(caller, project, ref)
-            out["message"] = "Auftrag erstellt."
+            out["message"] = tr("Auftrag erstellt.")
         elif action in ("done", "reopen", "start", "stop", "assign_me", "unassign", "due"):
             out["message"], new = self.task_action(caller, project, ref, action, due)
             if action == "start":
@@ -376,7 +387,7 @@ class Service:
         elif action in ("draft_ok", "draft_comment", "draft_release"):
             out["message"] = self.draft(caller, ref, action[6:], text)
         else:
-            raise Refused("Diese Aktion gibt es nicht.")
+            raise Refused(tr("Diese Aktion gibt es nicht."))
         return out
 
     def _head(self, p, props) -> dict[str, Any]:
@@ -400,15 +411,15 @@ class Service:
         if status and status != "aktiv":
             state = {"word": status, "tone": None}
         elif waiting:
-            state = {"word": "wartet auf " + ", ".join(waiting), "tone": "warn"}
+            state = {"word": tr("wartet auf {names}", names=", ".join(waiting)), "tone": "warn"}
         elif running or (age is not None and age <= 7):
-            state = {"word": "läuft", "tone": "ok"}
+            state = {"word": tr("läuft"), "tone": "ok"}
         elif not tasks:
-            state = {"word": "keine offenen Aufgaben", "tone": None}
+            state = {"word": tr("keine offenen Aufgaben"), "tone": None}
         elif age is not None and age <= 14:
-            state = {"word": "ruhig", "tone": None}
+            state = {"word": tr("ruhig"), "tone": None}
         else:  # ponytail: Projektebene, nicht je Aufgabe; sonst „hängt“ fast jedes Projekt (553 alte Aufgaben)
-            state = {"word": f"ruht seit {age} Tagen" if age is not None else "ruht", "tone": "warn"}
+            state = {"word": tr("ruht seit {age} Tagen", age=age) if age is not None else tr("ruht"), "tone": "warn"}
         return {
             "goal": p["goal"], "state": state,
             "phase": ({"index": cur + 1, "count": len(phases), "name": phases[cur]["name"]} if cur is not None else None),
@@ -419,10 +430,10 @@ class Service:
     def task_action(self, caller, key: str, ref: str, action: str, value: str = "") -> str:
         p = self._open_project(caller, key)
         if caller.kz not in self._members(p):
-            raise Refused("Nur Beteiligte ändern Aufgaben. Schick stattdessen einen Vorschlag.")
+            raise Refused(tr("Nur Beteiligte ändern Aufgaben. Schick stattdessen einen Vorschlag."))
         t = next((x for x in p["tasks"] if x["ref"] == _clip(ref, 20)), None)
         if t is None:
-            raise Refused("Diese Aufgabe gibt es so nicht mehr. Lade die Seite neu.")
+            raise Refused(tr("Diese Aufgabe gibt es so nicht mehr. Lade die Seite neu."))
         value = _clip(value, 20)
         if action in ("start", "assign_me"):
             self._not_asked(p["key"], t, caller)
@@ -437,9 +448,9 @@ class Service:
             "due": [{"op": "update", "id": t["ref"], "due": value}],
         }.get(_clip(action, 20))
         if ops is None:
-            raise Refused("Diese Aktion gibt es nicht.")
+            raise Refused(tr("Diese Aktion gibt es nicht."))
         if action == "due" and value and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
-            raise Refused("Das Datum hat nicht die Form JJJJ-MM-TT.")
+            raise Refused(tr("Das Datum hat nicht die Form JJJJ-MM-TT."))
         if action == "start" and len(ops) == 2:  # ein Commit, eine Zeile: beide Felder in einer Änderung
             ops = [{"op": "update", "id": t["ref"], "doing": True, "assignee": caller.kz}]
         r = self._write(caller, p["key"], ops, f"{action} {_clip(t['text'], 40)}")
@@ -447,42 +458,46 @@ class Service:
         if action == "done" and t.get("by"):
             giver = self._person(t["by"])
             if giver is not None and giver["id"] != caller.person_id:
-                self.store.add_message(caller.person_id, giver["id"], f"Erledigt: „{_clip(t['text'], 200)}“ ({p['key']}).")
-        return {"done": "Erledigt.", "reopen": "Wieder offen.", "start": "Läuft.", "stop": "Pausiert.",
-                "assign_me": "Du bist jetzt zuständig.", "unassign": "Niemand ist mehr zuständig.",
-                "due": "Termin gespeichert." if value else "Termin entfernt."}[action], new_ref
+                self.store.add_message(caller.person_id, giver["id"],
+                                       tr("Erledigt: „{text}“ ({project}).", text=_clip(t["text"], 200), project=p["key"]))
+        return {"done": tr("Erledigt."), "reopen": tr("Wieder offen."), "start": tr("Läuft."), "stop": tr("Pausiert."),
+                "assign_me": tr("Du bist jetzt zuständig."), "unassign": tr("Niemand ist mehr zuständig."),
+                "due": tr("Termin gespeichert.") if value else tr("Termin entfernt.")}[action], new_ref
 
     def task_prompt(self, caller, key: str, ref: str) -> str:
         """Auftrag für die Claude-Sitzung des Projekts: was gerade dran ist und wie es zurückgemeldet wird."""
         p = self._open_project(caller, key)
         t = next((x for x in p["tasks"] if x["ref"] == _clip(ref, 20)), None)
         if t is None:
-            raise Refused("Diese Aufgabe gibt es so nicht mehr. Lade die Seite neu.")
+            raise Refused(tr("Diese Aufgabe gibt es so nicht mehr. Lade die Seite neu."))
         who = lambda kz: (self._person(kz)["name"] if kz and self._person(kz) else kz) or ""
-        lines = [f"Dispatchd-Auftrag von {caller.name}: Wir arbeiten jetzt an dieser Aufgabe.", "",
-                 f"Projekt: {p['title'] or p['slug']} ({p['key']})",
+        via = {"claude": tr("per Claude"), "hand": tr("per Hand")}.get(t["via"]) or tr("Weg nicht erfasst")
+        lines = [tr("Dispatchd-Auftrag von {name}: Wir arbeiten jetzt an dieser Aufgabe.", name=caller.name), "",
+                 tr("Projekt: {title} ({key})", title=p["title"] or p["slug"], key=p["key"]),
                  f"Roadmap: {p['path']}",
-                 f"Aufgabe: {t['text']}",
-                 f"Kennung: {t['ref']}"]
-        meta = [x for x in (f"zuständig: {who(t['assignee'])}" if t["assignee"] else "",
-                            f"Termin: {t['due']}" if t["due"] else "",
-                            f"vergeben von: {who(t['by'])} ({VIA_WORD.get(t['via'], 'Weg nicht erfasst')})" if t["by"] else "") if x]
+                 tr("Aufgabe: {text}", text=t["text"]),
+                 tr("Kennung: {ref}", ref=t["ref"])]
+        meta = [x for x in (tr("zuständig: {who}", who=who(t["assignee"])) if t["assignee"] else "",
+                            tr("Termin: {due}", due=t["due"]) if t["due"] else "",
+                            tr("vergeben von: {who} ({via})", who=who(t["by"]), via=via) if t["by"] else "") if x]
         if meta:
-            lines.append("; ".join(meta).capitalize())
+            lines.append(_capfirst("; ".join(meta)))
         if p["goal"]:
-            lines.append(f"Ziel des Projekts: {p['goal']}")
+            lines.append(tr("Ziel des Projekts: {goal}", goal=p["goal"]))
         if p["stand"]:
-            lines.append(f"Stand: {p['stand']}")
+            lines.append(tr("Stand: {stand}", stand=p["stand"]))
         if p["decisions"]:
             d = p["decisions"][0]
-            lines.append(f"Letzte Entscheidung ({d['date']}): {d['text']}")
+            lines.append(tr("Letzte Entscheidung ({date}): {text}", date=d["date"], text=d["text"]))
         if self.config.files_hint:
-            lines.append("Dateien: " + self.config.files_hint.replace("<Projekt-Schlüssel>", p["key"]))
-        lines += ["", "So gehst du vor:",
-                  "1. Lies die Roadmap. Kläre offene Fragen mit mir, bevor du etwas baust.",
-                  f"2. Halte Zwischenschritte, Entscheidungen und neue offene Punkte mit dem Werkzeug report fest "
-                  f"(project: {p['key']}).",
-                  f"3. Ist die Aufgabe fertig, melde sie mit report und done: [\"{t['ref']}\"]. Dispatchd hakt sie dann ab."]
+            lines.append(tr("Dateien: {hint}", hint=self.config.files_hint.replace(
+                "<Projekt-Schlüssel>", p["key"]).replace("<project-key>", p["key"])))  # i18n: ok
+        lines += ["", tr("So gehst du vor:"),
+                  tr("1. Lies die Roadmap. Kläre offene Fragen mit mir, bevor du etwas baust."),
+                  tr("2. Halte Zwischenschritte, Entscheidungen und neue offene Punkte mit dem Werkzeug report fest "
+                     "(project: {key}).", key=p["key"]),
+                  tr("3. Ist die Aufgabe fertig, melde sie mit report und done: [\"{ref}\"]. Dispatchd hakt sie dann ab.",
+                     ref=t["ref"])]
         return "\n".join(lines)
 
     def compose(self, caller, key: str, kind: str, text: str, to: str = "", due: str = "", where: str = "") -> str:
@@ -490,36 +505,37 @@ class Service:
         p = self._open_project(caller, key)
         text, where, due = _clip(text, 300), _clip(where, 300), _clip(due, 20)
         if not text:
-            raise Refused("Das Feld ist leer.")
+            raise Refused(tr("Das Feld ist leer."))
         if due and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", due):
-            raise Refused("Das Datum hat nicht die Form JJJJ-MM-TT.")
+            raise Refused(tr("Das Datum hat nicht die Form JJJJ-MM-TT."))
         self._guard(caller.person_id, "web.guard", [text] + ([where] if where else []))
         member = caller.kz in self._members(p)
         target = self._person(to) if _clip(to, 80) else None
         if _clip(to, 80) and target is None:
-            raise Refused("Diese Person ist im Team nicht bekannt.")
+            raise Refused(tr("Diese Person ist im Team nicht bekannt."))
         if kind == "task" and target is not None and target["id"] != caller.person_id:
             if FILE_WORDS.search(text) and not (HAS_PATH.search(where) or HAS_PATH.search(text)):
-                hint = f" Üblich ist: {self.config.files_hint}." if self.config.files_hint else ""
-                raise Refused("Der Text nennt Dateien. Trag im Feld Ablageort den Ordnerpfad ein, damit "
-                              + target["name"] + " sie findet." + hint)
+                raise Refused(tr("Der Text nennt Dateien. Trag im Feld Ablageort den Ordnerpfad ein, damit {name} sie findet.",
+                                 name=target["name"]) + self._usual())
             pid = self.store.add_proposal(caller.person_id, target["id"], p["key"], text, "", where, via="hand")
-            return f"Vorschlag P{pid} an {target['name']} gesendet. Eine Aufgabe wird daraus erst mit der Annahme."
+            return tr("Vorschlag P{pid} an {name} gesendet. Eine Aufgabe wird daraus erst mit der Annahme.",
+                      pid=pid, name=target["name"])
         if not member:
-            raise Refused("Nur Beteiligte schreiben direkt in dieses Projekt. Wähle eine Person und schick einen Vorschlag.")
+            raise Refused(tr("Nur Beteiligte schreiben direkt in dieses Projekt. Wähle eine Person und schick einen Vorschlag."))
         if kind == "task":
             op = {"op": "open", "text": text, "by": caller.kz, "via": "hand",
                   **({"assignee": caller.kz} if target is not None else {}),
                   **({"due": due} if due else {})}
-            r = self._write(caller, p["key"], [op], "Aufgabe " + _clip(text, 40))
-            return f"Aufgabe {r['results'][0].get('id', '')} angelegt."
+            r = self._write(caller, p["key"], [op], tr("Aufgabe {text}", text=_clip(text, 40)))
+            return tr("Aufgabe {id} angelegt.", id=r["results"][0].get("id", ""))
         if kind == "decision":
-            self._write(caller, p["key"], [{"op": "decision", "text": text}], "Entscheidung " + _clip(text, 40))
-            return "Entscheidung eingetragen."
+            self._write(caller, p["key"], [{"op": "decision", "text": text}],
+                        tr("Entscheidung {text}", text=_clip(text, 40)))
+            return tr("Entscheidung eingetragen.")
         if kind == "stand":
-            self._write(caller, p["key"], [{"op": "stand", "text": text}], "Stand " + _clip(text, 40))
-            return "Stand eingetragen."
-        raise Refused("Wähle Aufgabe, Entscheidung oder Stand.")
+            self._write(caller, p["key"], [{"op": "stand", "text": text}], tr("Stand {text}", text=_clip(text, 40)))
+            return tr("Stand eingetragen.")
+        raise Refused(tr("Wähle Aufgabe, Entscheidung oder Stand."))
 
     def _project(self, key: str) -> dict[str, Any] | None:
         return next((p for p in self.snapshot()["projects"] if p["key"] == key), None)
@@ -567,20 +583,22 @@ class Service:
         except PermissionError:
             return ""
         choice = _clip(choice, 120)
-        if choice.lower() == "privat":
+        if choice.lower() in ("privat", "private"):  # i18n: ok
             self.store.set_session_private(sid)
-            return (f"Gemerkt: Diese Sitzung ist privat. {self.config.brand_name} hält nichts davon fest. "
-                    f"Ruf in dieser Sitzung keine {self.config.brand_name}-Werkzeuge mehr auf.")
+            return tr("Gemerkt: Diese Sitzung ist privat. {brand} hält nichts davon fest. "
+                      "Ruf in dieser Sitzung keine {brand}-Werkzeuge mehr auf.", brand=self.config.brand_name)
         if choice:
             p = self._project(choice)
             if p is None or not self._mine(caller.kz, p):
-                raise Refused("Dieses Projekt gibt es nicht, oder es gehört nicht zu " + caller.name + ".")
+                raise Refused(tr("Dieses Projekt gibt es nicht, oder es gehört nicht zu {name}.", name=caller.name))
             self.store.set_session_project(sid, p["key"], overwrite=True)
-            return f"Gemerkt: Diese Sitzung gehört zum Projekt {p['key']} ({p['title'] or p['slug']}). " + self._open_line(p)
+            return tr("Gemerkt: Diese Sitzung gehört zum Projekt {key} ({title}).",
+                      key=p["key"], title=p["title"] or p["slug"]) + " " + self._open_line(p)
         if row["private"]:
             return ""
         place = self._place(caller, sid, row["cwd"] or "") if (new or not row["project"]) else None
-        parts = [self._greeting(caller, place, sid) + f"\nDie session_id dieser Sitzung für report ist {sid}."] if new else []
+        parts = [self._greeting(caller, place, sid) + "\n"
+                 + tr("Die session_id dieser Sitzung für report ist {sid}.", sid=sid)] if new else []
         news = self._deliver(caller, sid)
         if news:
             parts.append(news)
@@ -599,100 +617,122 @@ class Service:
         todo = [t for t in p["tasks"] if not t["done"]][:6]
         if not todo:  # wer was hat, damit niemand doppelt arbeitet
             return ""
-        return f"Offen in {p['key']}: " + "; ".join(
-            f"{t['ref']} „{_clip(t['text'], 90)}“" + (f" (@{t['assignee']}{', läuft' if t['doing'] else ''})"
-                                                      if t["assignee"] else " (frei)") for t in todo) + "."
+        items = "; ".join(
+            tr("{ref} „{text}“", ref=t["ref"], text=_clip(t["text"], 90))
+            + (f" (@{t['assignee']}" + (tr(", läuft") if t["doing"] else "") + ")" if t["assignee"]
+               else " " + tr("(frei)")) for t in todo)
+        return tr("Offen in {key}: {items}.", key=p["key"], items=items)
 
     def _intake(self, caller, sid: str, mine: list, key: str | None) -> str:
         """Startfragen, wörtlich. Jede Option sagt, was nach dem Klick passiert: niemand muss sie erklären."""
         brand, firm = self.config.brand_name, self.config.firm_name
-        for_firm, in_firm = (firm, f"bei {firm}") if firm else ("die Firma", "in der Firma")
+        for_firm = firm or tr("die Firma")
+        in_firm = tr("bei {firm}", firm=firm) if firm else tr("in der Firma")
+        # Die Bezeichnungen der Optionen kommen im Text mehrfach vor und müssen überall gleich lauten.
+        company, private, question = tr("Firmenprojekt"), tr("Privat"), tr("Nur eine Frage")
+        new_proj, alone, others = tr("Neues Projekt"), tr("Allein"), tr("Mit anderen")
+        internal, customer, public, unknown = tr("Nur intern"), tr("Kunde/Partner"), tr("Öffentlich"), tr("Weiß noch nicht")
+        who_head = tr("Mit wem?")
         first = [p for p in mine if p["key"] == key] + [p for p in mine if p["key"] != key]
-        projs = "; ".join(f"Label „{_clip(p['title'] or p['slug'], 40)}“, Beschreibung „{self._head(p, [])['state']['word']}“"
-                          f" (Schlüssel für pulse: {p['key']})" for p in first[:3])
+        projs = [tr("Label „{title}“, Beschreibung „{state}“ (Schlüssel für pulse: {key})",
+                    title=_clip(p["title"] or p["slug"], 40), state=self._head(p, [])["state"]["word"], key=p["key"])
+                 for p in first[:3]]
         team = [f"{p['name']} ({p['kz']})" for p in self.store.persons() if p["kz"] != caller.kz]
-        q = lambda h, t, opts: f"header „{h}“, Frage „{t}“, Optionen: " + "; ".join(
-            f"Label „{a}“, Beschreibung „{b}“" for a, b in opts)
+        opt = lambda a, b: tr("Label „{a}“, Beschreibung „{b}“", a=a, b=b)
+        q = lambda h, t, opts: tr("header „{h}“, Frage „{t}“, Optionen: {opts}", h=h, t=t, opts="; ".join(opts))
         return "\n".join([
-            f"[{brand}-Startfragen] PFLICHT, bevor du auf die erste Nachricht eingehst: stelle diese Fragen mit "
-            "AskUserQuestion, Wortlaut genau wie hier, ohne eigene Erklärung davor. Erst danach bearbeitest du die "
-            "Nachricht. Gibt es andere Startfragen im Kontext (zum Beispiel [Team-Intake]), gelten nur diese hier.",
-            "FRAGE 1: " + q("Wofür?", "Wofür ist diese Sitzung?", [
-                ("Firmenprojekt", f"Arbeit für {for_firm}. Fortschritte landen im Projektstand, den das Team sieht."),
-                ("Privat", "Nichts davon erscheint im Team-Stand."),
-                ("Nur eine Frage", "Keine Projektarbeit, nichts wird festgehalten.")]) + ".",
-            f"  Privat oder Nur eine Frage: rufe pulse mit session_id {sid} und choice „privat“ auf. Danach in dieser "
-            f"Sitzung keine {brand}-Werkzeuge mehr.",
-            ("FRAGE 2 (nur bei Firmenprojekt): header „Projekt“, Frage „An welchem Projekt arbeitest du?“, Optionen: "
-             + projs + "; Label „Neues Projekt“, Beschreibung „Danach folgen drei kurze Fragen.“. "
-             f"Bestehendes Projekt: rufe pulse mit session_id {sid} und choice = Schlüssel des Projekts auf. "
-             "Ein anderes eigenes Projekt tippt der Nutzer über Other.") if projs else
-            "FRAGE 2 entfällt: Es gibt noch keine eigenen Projekte. Bei Firmenprojekt gleich weiter mit FRAGE 3.",
-            "FRAGE 3 (nur bei Neues Projekt): frag zuerst im Chat nach dem Projektnamen. Dann EIN AskUserQuestion-"
-            "Aufruf mit zwei Fragen: " + q("Mit wem?", "Allein oder mit anderen?", [
-                ("Allein", "Nur du arbeitest daran. Es startet sofort."),
-                ("Mit anderen", "Claude schreibt zuerst einen kurzen Plan. Die anderen sehen ihn, du gibst ihn frei.")])
-            + " UND " + q("Ergebnisse", "Wer sieht die Ergebnisse?", [
-                ("Nur intern", f"Nur Leute {in_firm}."), ("Kunde/Partner", "Ergebnisse gehen direkt nach draußen."),
-                ("Öffentlich", "Website, LinkedIn, Presse."), ("Weiß noch nicht", "Lässt sich später ändern.")]) + ".",
-            "  ai_act daraus: Nur intern = intern, Kunde/Partner = kunde, Öffentlich = oeffentlich, Weiß noch nicht = offen.",
-            f"  Allein: report mit session_id {sid}, new_project_title = Projektname, ai_act und, wenn genannt, goal.",
-            ("  Mit anderen: " + (f"beteiligt ist {team[0]}, keine weitere Frage." if len(team) == 1 else
-             "Namen ankreuzen lassen (AskUserQuestion, multiSelect, 2 bis 4 Namen je Frage, bei mehr als 4 gleichmäßig "
-             f"auf mehrere Fragen im selben Aufruf verteilen, header „Mit wem? 1/2“ usw.) aus: {', '.join(team)}.")
-             + " Dann Skill projekt-konzept und plan mit members und ai_act.") if team else
-            "  Mit anderen: Im Team ist noch niemand sonst angelegt. Sag das und lege das Projekt wie bei Allein an.",
+            tr("[{brand}-Startfragen] PFLICHT, bevor du auf die erste Nachricht eingehst: stelle diese Fragen mit "
+               "AskUserQuestion, Wortlaut genau wie hier, ohne eigene Erklärung davor. Erst danach bearbeitest du die "
+               "Nachricht. Gibt es andere Startfragen im Kontext (zum Beispiel [Team-Intake]), gelten nur diese hier.",
+               brand=brand),
+            tr("FRAGE 1: {q}.", q=q(tr("Wofür?"), tr("Wofür ist diese Sitzung?"), [
+                opt(company, tr("Arbeit für {firm}. Fortschritte landen im Projektstand, den das Team sieht.", firm=for_firm)),
+                opt(private, tr("Nichts davon erscheint im Team-Stand.")),
+                opt(question, tr("Keine Projektarbeit, nichts wird festgehalten."))])),
+            tr("  {private} oder {question}: rufe pulse mit session_id {sid} und choice „privat“ auf. Danach in dieser "
+               "Sitzung keine {brand}-Werkzeuge mehr.", private=private, question=question, sid=sid, brand=brand),
+            tr("FRAGE 2 (nur bei {company}): {q}. Bestehendes Projekt: rufe pulse mit session_id {sid} und choice = "
+               "Schlüssel des Projekts auf. Ein anderes eigenes Projekt tippt der Nutzer über Other.",
+               company=company, sid=sid,
+               q=q(tr("Projekt"), tr("An welchem Projekt arbeitest du?"),
+                   projs + [opt(new_proj, tr("Danach folgen drei kurze Fragen."))])) if projs else
+            tr("FRAGE 2 entfällt: Es gibt noch keine eigenen Projekte. Bei {company} gleich weiter mit FRAGE 3.",
+               company=company),
+            tr("FRAGE 3 (nur bei {new}): frag zuerst im Chat nach dem Projektnamen. Dann EIN AskUserQuestion-"
+               "Aufruf mit zwei Fragen: {q1} UND {q2}.", new=new_proj,
+               q1=q(who_head, tr("Allein oder mit anderen?"), [
+                   opt(alone, tr("Nur du arbeitest daran. Es startet sofort.")),
+                   opt(others, tr("Claude schreibt zuerst einen kurzen Plan. Die anderen sehen ihn, du gibst ihn frei."))]),
+               q2=q(tr("Ergebnisse"), tr("Wer sieht die Ergebnisse?"), [
+                   opt(internal, tr("Nur Leute {in_firm}.", in_firm=in_firm)),
+                   opt(customer, tr("Ergebnisse gehen direkt nach draußen.")),
+                   opt(public, tr("Website, LinkedIn, Presse.")),
+                   opt(unknown, tr("Lässt sich später ändern."))])),
+            tr("  ai_act daraus: {internal} = intern, {customer} = kunde, {public} = oeffentlich, {unknown} = offen.",
+               internal=internal, customer=customer, public=public, unknown=unknown),
+            tr("  {alone}: report mit session_id {sid}, new_project_title = Projektname, ai_act und, wenn genannt, goal.",
+               alone=alone, sid=sid),
+            tr("  {others}: {how} Dann Skill projekt-konzept und plan mit members und ai_act.", others=others,
+               how=tr("beteiligt ist {name}, keine weitere Frage.", name=team[0]) if len(team) == 1 else
+               tr("Namen ankreuzen lassen (AskUserQuestion, multiSelect, 2 bis 4 Namen je Frage, bei mehr als 4 "
+                  "gleichmäßig auf mehrere Fragen im selben Aufruf verteilen, header „{header} 1/2“ usw.) aus: {team}.",
+                  header=who_head, team=", ".join(team))) if team else
+            tr("  {others}: Im Team ist noch niemand sonst angelegt. Sag das und lege das Projekt wie bei {alone} an.",
+               others=others, alone=alone),
         ])
 
     def _greeting(self, caller, place: tuple[str | None, list[str]] | None = None, sid: str = "") -> str:
         brand, name, kz = self.config.brand_name, caller.name, caller.kz
         snap = self.snapshot()
         mine = [p for p in snap["projects"] if self._mine(kz, p)]
-        lines = [f"{brand}: Diese Sitzung gehört zu {name} ({kz}). {brand} pflegt den Stand der Projekte, "
-                 f"niemand führt Listen von Hand."]
+        lines = [tr("{brand}: Diese Sitzung gehört zu {name} ({kz}). {brand} pflegt den Stand der Projekte, "
+                    "niemand führt Listen von Hand.", brand=brand, name=name, kz=kz)]
         person = self.store.person(caller.person_id)
         if sid and person is not None and person["intake"]:
             lines.insert(0, self._intake(caller, sid, mine, (place or (None, []))[0]))
         if mine:
             shown = ", ".join(f"{p['key']} ({p['title'] or p['slug']})" for p in mine[:25])
-            more = f" und {len(mine) - 25} weitere" if len(mine) > 25 else ""
-            lines.append(f"Projekte von {name}: {shown}{more}.")
+            lines.append(tr("Projekte von {name}: {shown} und {n} weitere.", name=name, shown=shown, n=len(mine) - 25)
+                         if len(mine) > 25 else tr("Projekte von {name}: {shown}.", name=name, shown=shown))
         elif snap.get("stale"):
-            lines.append("Die Projektliste ist gerade nicht erreichbar.")
+            lines.append(tr("Die Projektliste ist gerade nicht erreichbar."))
         tasks = [(p["key"], t) for p in snap["projects"] for t in p["tasks"]
                  if not t["done"] and t["assignee"] == kz]
         if tasks:
-            lines.append("Offene Aufgaben für " + name + ": "
-                         + "; ".join(f"{t['ref']} „{_clip(t['text'], 100)}“ ({key})" for key, t in tasks[:8]) + ".")
+            lines.append(tr("Offene Aufgaben für {name}: {items}.", name=name, items="; ".join(
+                tr("{ref} „{text}“ ({key})", ref=t["ref"], text=_clip(t["text"], 100), key=key) for key, t in tasks[:8])))
         key, cands = place or (None, [])
         if key and (p := self._project(key)):
-            lines.append(f"Diese Sitzung gehört zum Projekt {key} ({p['title'] or p['slug']}), erkannt am Arbeitsordner. "
-                         "report braucht dann kein project.")
+            lines.append(tr("Diese Sitzung gehört zum Projekt {key} ({title}), erkannt am Arbeitsordner. "
+                            "report braucht dann kein project.", key=key, title=p["title"] or p["slug"]))
             if (o := self._open_line(p)):
                 lines.append(o)
         elif len(cands) > 1:
-            lines.append("Zu welchem Projekt diese Sitzung gehört, ist nicht eindeutig: " + ", ".join(cands)
-                         + ". Frag einmal nach und nenne es im ersten report; danach merkt sich "
-                         + brand + " das Projekt.")
+            lines.append(tr("Zu welchem Projekt diese Sitzung gehört, ist nicht eindeutig: {candidates}. Frag einmal "
+                            "nach und nenne es im ersten report; danach merkt sich {brand} das Projekt.",
+                            candidates=", ".join(cands), brand=brand))
         else:
-            lines.append("Zu welchem Projekt diese Sitzung gehört, ist offen. Geht es um Projektarbeit, frag einmal "
-                         "nach und nenne es im ersten report; danach merkt sich " + brand + " das Projekt.")
-        lines.append(
-            "Nach einem abgeschlossenen Schritt, einer Entscheidung oder einem neuen offenen Punkt hält das "
-            "Werkzeug report das fest (project wie oben). Beginnt die Arbeit an einer offenen Aufgabe, meldet "
-            "task mit action take das zuerst; gehört sie schon jemand anderem, nicht anfangen. Sagt " + name + ", dass jemand aus dem Team "
-            "etwas übernehmen könnte, gehört das als mention in denselben Bericht. Nicht in Berichte gehören "
-            "Geschäftsgeheimnisse, Zugangsdaten und Namen von Partnern, Kunden oder Lieferanten. "
-            "Geht es um Dateien für jemand anderen, steht immer der Ablageort dabei (Ordnerpfad"
-            + (f", üblich: {self.config.files_hint}" if self.config.files_hint else "") + "), "
-            "sonst findet dessen Claude sie nicht.")
-        lines.append("Neues Projekt mit mehreren Personen: erst ein Konzept über den Skill projekt-konzept und das "
-                     "Werkzeug plan; die verantwortliche Person gibt es frei, dann steht es in der Roadmap.")
-        lines.append("Team: " + self._people_line() + ".")
+            lines.append(tr("Zu welchem Projekt diese Sitzung gehört, ist offen. Geht es um Projektarbeit, frag einmal "
+                            "nach und nenne es im ersten report; danach merkt sich {brand} das Projekt.", brand=brand))
+        usual = tr(", üblich: {hint}", hint=self.config.files_hint) if self.config.files_hint else ""
+        lines.append(" ".join([
+            tr("Nach einem abgeschlossenen Schritt, einer Entscheidung oder einem neuen offenen Punkt hält das "
+               "Werkzeug report das fest (project wie oben)."),
+            tr("Beginnt die Arbeit an einer offenen Aufgabe, meldet task mit action take das zuerst; gehört sie "
+               "schon jemand anderem, nicht anfangen."),
+            tr("Sagt {name}, dass jemand aus dem Team etwas übernehmen könnte, gehört das als mention in denselben "
+               "Bericht.", name=name),
+            tr("Nicht in Berichte gehören Geschäftsgeheimnisse, Zugangsdaten und Namen von Partnern, Kunden oder "
+               "Lieferanten."),
+            tr("Geht es um Dateien für jemand anderen, steht immer der Ablageort dabei (Ordnerpfad{usual}), sonst "
+               "findet dessen Claude sie nicht.", usual=usual)]))
+        lines.append(tr("Neues Projekt mit mehreren Personen: erst ein Konzept über den Skill projekt-konzept und das "
+                        "Werkzeug plan; die verantwortliche Person gibt es frei, dann steht es in der Roadmap."))
+        lines.append(tr("Team: {people}.", people=self._people_line()))
         if person is not None and person["leitstand"]:
-            lines.append("Leitstand: Für " + name + " ist die Einrichtung des Leitstands (eigene Übersicht in der "
-                         "Claude-App) freigeschaltet. Biete sie einmal an, wenn es passt; dafür gibt es den Skill "
-                         "leitstand-einrichten. Nicht ungefragt starten.")
+            lines.append(tr("Leitstand: Für {name} ist die Einrichtung des Leitstands (eigene Übersicht in der "
+                            "Claude-App) freigeschaltet. Biete sie einmal an, wenn es passt; dafür gibt es den Skill "
+                            "leitstand-einrichten. Nicht ungefragt starten.", name=name))
         return "\n".join(lines)
 
     def _deliver(self, caller, sid: str | None) -> str:
@@ -704,27 +744,28 @@ class Service:
         for it in items:
             if it["kind"] == "proposal":
                 has_proposal = True
-                z = f"Vorschlag P{it['id']} von {names.get(it['from_person'], '?')} im Projekt {it['project']}: „{it['task']}“."
+                z = tr("Vorschlag P{id} von {who} im Projekt {project}: „{task}“.", id=it["id"],
+                       who=names.get(it["from_person"], "?"), project=it["project"], task=it["task"])
                 if it["done_when"]:
-                    z += f" Fertig, wenn: {it['done_when']}."
+                    z += " " + tr("Fertig, wenn: {done_when}.", done_when=it["done_when"])
                 if it["where_text"]:
-                    z += f" Ort: {it['where_text']}."
+                    z += " " + tr("Ort: {where}.", where=it["where_text"])
             elif it["kind"] == "answer":
                 who = names.get(it["to_person"], "?")
                 if it["status"] == "accepted":
-                    z = f"{who} hat Vorschlag P{it['id']} angenommen: „{it['task']}“."
+                    z = tr("{who} hat Vorschlag P{id} angenommen: „{task}“.", who=who, id=it["id"], task=it["task"])
                 else:
-                    z = f"{who} hat Vorschlag P{it['id']} abgelehnt: „{it['task']}“."
+                    z = tr("{who} hat Vorschlag P{id} abgelehnt: „{task}“.", who=who, id=it["id"], task=it["task"])
                     if it["reason"]:
-                        z += f" Grund: {it['reason']}."
+                        z += " " + tr("Grund: {reason}.", reason=it["reason"])
             else:
-                z = f"Nachricht von {names.get(it['from_person'], '?')}: {it['text']}"
+                z = tr("Nachricht von {who}: {text}", who=names.get(it["from_person"], "?"), text=it["text"])
             out.append("- " + z)
             self.store.mark_delivered(caller.person_id, it["kind"], it["id"], sid)
-        text = f"{self.config.brand_name}: Neu für {caller.name}:\n" + "\n".join(out)
+        text = tr("{brand}: Neu für {name}:", brand=self.config.brand_name, name=caller.name) + "\n" + "\n".join(out)
         if has_proposal:
-            text += (f"\nÜber Annahme oder Ablehnung entscheidet {caller.name} selbst. "
-                     "Danach trägt das Werkzeug respond die Antwort ein.")
+            text += "\n" + tr("Über Annahme oder Ablehnung entscheidet {name} selbst. "
+                              "Danach trägt das Werkzeug respond die Antwort ein.", name=caller.name)
         return text
 
     # -- stop_check -----------------------------------------------------------
@@ -756,12 +797,13 @@ class Service:
             self.store.mark_report(sid)
             return ""
         mins = int((utcnow() - since).total_seconds() // 60)
-        reason = (
-            f"{self.config.brand_name}: Seit {mins} Minuten gibt es aus dieser Sitzung keinen Bericht. "
-            "Halte jetzt mit dem Werkzeug report fest, was erledigt, neu offen oder entschieden ist, "
-            "und nenne erwähnte Kolleginnen und Kollegen als mention. "
-            "Gab es nichts Festhaltenswertes, rufe report mit nothing=true auf. "
-            f"Die session_id für report ist {sid}.")
+        reason = " ".join([
+            tr("{brand}: Seit {mins} Minuten gibt es aus dieser Sitzung keinen Bericht.",
+               brand=self.config.brand_name, mins=mins),
+            tr("Halte jetzt mit dem Werkzeug report fest, was erledigt, neu offen oder entschieden ist, "
+               "und nenne erwähnte Kolleginnen und Kollegen als mention."),
+            tr("Gab es nichts Festhaltenswertes, rufe report mit nothing=true auf."),
+            tr("Die session_id für report ist {sid}.", sid=sid)])
         # additionalContext setzt die Unterhaltung fort, ohne dass Claude Code einen Hook-Fehler anzeigt
         return json.dumps({"hookSpecificOutput": {"hookEventName": "Stop", "additionalContext": reason}},
                           ensure_ascii=False)
@@ -778,26 +820,26 @@ class Service:
         try:
             row, _ = self.store.touch_session(sid, caller.person_id)
         except PermissionError:
-            raise Refused("Diese session_id gehört zu einer anderen Person.") from None
+            raise Refused(tr("Diese session_id gehört zu einer anderen Person.")) from None
         if row["private"]:
-            raise Refused("Diese Sitzung ist privat. Davon hält " + self.config.brand_name + " nichts fest.")
+            raise Refused(tr("Diese Sitzung ist privat. Davon hält {brand} nichts fest.", brand=self.config.brand_name))
         from_session = not str(project or "").strip() and explicit and bool(row["project"])
         if from_session:
             project = row["project"]
         if nothing:
             self.store.mark_report(sid)
-            return "Notiert: nichts zu berichten."
+            return tr("Notiert: nichts zu berichten.")
         done = [_clip(x, 400) for x in (done or []) if _clip(x, 400)]
         opened = [_clip(x, 400) for x in (opened or []) if _clip(x, 400)]
         decisions = [_clip(x, 400) for x in (decisions or []) if _clip(x, 400)]
         stand = _clip(stand, 400)
         goal = _clip(goal, 400)
         if goal and not decisions and not new_project_title:  # ein neues Ziel ist eine Entscheidung: der Grund gehört dazu
-            raise Refused("Ein neues Ziel braucht eine Zeile in decisions: was sich ändert und warum.")
+            raise Refused(tr("Ein neues Ziel braucht eine Zeile in decisions: was sich ändert und warum."))
         ment = [{k: _clip((m or {}).get(k), 400) for k in ("person", "task", "done_when", "where")}
                 for m in (mentions or [])]
         if not (done or opened or decisions or ment or stand or goal or new_project_title):
-            raise Refused("Der Bericht ist leer. Gab es nichts zu berichten, rufe report mit nothing=true auf.")
+            raise Refused(tr("Der Bericht ist leer. Gab es nichts zu berichten, rufe report mit nothing=true auf."))
 
         free = ([d for d in done if not REF.match(d)] + opened + decisions + ([stand] if stand else [])
                 + ([goal] if goal else [])
@@ -807,12 +849,12 @@ class Service:
         targets = []
         for m in ment:
             if not m["task"]:
-                raise Refused("Jede mention braucht eine Aufgabe (task).")
+                raise Refused(tr("Jede mention braucht eine Aufgabe (task)."))
             self._require_location(m["task"] + " " + m["done_when"], m["where"])
             p = self._person(m["person"])
             if p is None:
-                raise Refused("Eine erwähnte Person ist im Team nicht bekannt. Bekannt sind: "
-                              + self._people_line() + ". Frag nach, wer gemeint ist.")
+                raise Refused(tr("Eine erwähnte Person ist im Team nicht bekannt. Bekannt sind: {people}. "
+                                 "Frag nach, wer gemeint ist.", people=self._people_line()))
             targets.append(p)
 
         project = _clip(project, 120)
@@ -828,9 +870,9 @@ class Service:
             proj = None  # fremdes eigenes Projekt ohne Freigabe: wie nicht vorhanden, auch kein Hinweis darauf
         if proj is None:
             mine = [p["key"] for p in self.snapshot()["projects"] if self._mine(caller.kz, p)][:40]
-            raise Refused("Dieses Projekt gibt es nicht. Projekte von " + caller.name + ": "
-                          + (", ".join(mine) or "noch keine") + ". Für ein neues Projekt new_project_title setzen. "
-                          "Im Zweifel einmal nachfragen, zu welchem Projekt die Arbeit gehört.")
+            raise Refused(tr("Dieses Projekt gibt es nicht. Projekte von {name}: {projects}. Für ein neues Projekt "
+                             "new_project_title setzen. Im Zweifel einmal nachfragen, zu welchem Projekt die Arbeit "
+                             "gehört.", name=caller.name, projects=", ".join(mine) or tr("noch keine")))
 
         if explicit:
             self.store.set_session_project(sid, project, overwrite=True)
@@ -850,43 +892,48 @@ class Service:
         if goal:
             ops.append({"op": "goal", "text": goal})
 
-        summary = _clip(f"{len(done)} erledigt, {len(opened)} offen, {len(decisions)} entschieden", 60)
+        summary = _clip(tr("{done} erledigt, {opened} offen, {decisions} entschieden",
+                           done=len(done), opened=len(opened), decisions=len(decisions)), 60)
         payload = {"done": done, "opened": opened, "decisions": decisions, "mentions": ment, "stand": stand,
                    "ops": ops, "summary": summary}
         event_id = self.store.add_event(caller.person_id, sid, "report", project, payload)
         result = self._apply(event_id, caller.kz, project, ops, summary) if ops else {"ok": True, "results": []}
 
-        out = [f"Projekt {project} angelegt."] if created else []
+        out = [tr("Projekt {project} angelegt.", project=project)] if created else []
         if result.get("ok"):
             res = result.get("results", [])
             new_ids = [r["id"] for r, op in zip(res, ops) if r.get("ok") and op["op"] in ("open", "done_new")]
             bad = [op.get("id") for r, op in zip(res, ops) if not r.get("ok") and op["op"] == "done"]
             n_ok = sum(1 for r in res if r.get("ok"))
             if ops:
-                out.append(f"Eingetragen in {project}" + (" (Projekt dieser Sitzung)" if from_session else "")
-                           + f": {n_ok} von {len(ops)} Einträgen."
-                           + (f" Neue Kennungen: {', '.join(new_ids)}." if new_ids else ""))
+                out.append(tr("Eingetragen in {project} (Projekt dieser Sitzung): {ok} von {total} Einträgen.",
+                              project=project, ok=n_ok, total=len(ops)) if from_session else
+                           tr("Eingetragen in {project}: {ok} von {total} Einträgen.",
+                              project=project, ok=n_ok, total=len(ops)))
+                if new_ids:
+                    out[-1] += " " + tr("Neue Kennungen: {ids}.", ids=", ".join(new_ids))
             if bad:
-                out.append("Unbekannte Kennung: " + ", ".join(bad)
-                           + ". Die gültigen Kennungen zeigt status mit scope project:" + project + ".")
+                out.append(tr("Unbekannte Kennung: {ids}. Die gültigen Kennungen zeigt status mit scope project:{project}.",
+                              ids=", ".join(bad), project=project))
             # wer die Aufgabe vergeben hat, erfährt vom Abschluss
             for r, op in zip(res, ops):
                 t = by_ref.get(op.get("id")) if op["op"] == "done" and r.get("ok") else None
                 giver = self._person(t["by"]) if t and t.get("by") else None
                 if giver is not None and giver["id"] != caller.person_id:
                     self.store.add_message(caller.person_id, giver["id"],
-                                           f"Erledigt: „{_clip(t['text'], 200)}“ ({project}).")
+                                           tr("Erledigt: „{text}“ ({project}).", text=_clip(t["text"], 200), project=project))
         elif result.get("error") in RETRY:
-            out.append("Der Bericht ist gespeichert. Die Roadmap ist gerade nicht erreichbar, "
-                       "der Eintrag folgt automatisch.")
+            out.append(tr("Der Bericht ist gespeichert. Die Roadmap ist gerade nicht erreichbar, "
+                          "der Eintrag folgt automatisch."))
         else:
-            out.append("Der Bericht ist gespeichert, aber kein Eintrag konnte in die Roadmap geschrieben werden.")
+            out.append(tr("Der Bericht ist gespeichert, aber kein Eintrag konnte in die Roadmap geschrieben werden."))
 
         for m, p in zip(ment, targets):
             if p["id"] != caller.person_id:
                 pid = self.store.add_proposal(caller.person_id, p["id"], project, m["task"], m["done_when"], m["where"],
                                              via="claude")
-                out.append(f"Vorschlag P{pid} an {p['name']} gesendet. Eine Aufgabe wird daraus erst mit der Annahme.")
+                out.append(tr("Vorschlag P{pid} an {name} gesendet. Eine Aufgabe wird daraus erst mit der Annahme.",
+                              pid=pid, name=p["name"]))
         self.store.mark_report(sid)
         self.store.audit(f"person:{caller.person_id}", "report", project,
                          "ok" if result.get("ok") else str(result.get("error")))
@@ -900,48 +947,50 @@ class Service:
         try:
             row, _ = self.store.touch_session(sid, caller.person_id)
         except PermissionError:
-            raise Refused("Diese session_id gehört zu einer anderen Person.") from None
+            raise Refused(tr("Diese session_id gehört zu einer anderen Person.")) from None
         project = _clip(project, 120) or (row["project"] if explicit else "") or ""
         p = self._project(project) or (self.snapshot(force=True) and self._project(project))
         if p is None:
             mine = [x["key"] for x in self.snapshot()["projects"] if self._mine(caller.kz, x)][:40]
-            raise Refused("Projekt fehlt oder ist unbekannt. Projekte von " + caller.name + ": "
-                          + (", ".join(mine) or "noch keine") + ".")
+            raise Refused(tr("Projekt fehlt oder ist unbekannt. Projekte von {name}: {projects}.",
+                             name=caller.name, projects=", ".join(mine) or tr("noch keine")))
         if caller.kz not in self._members(p):
-            raise Refused("Nur Beteiligte ändern Aufgaben. Für andere: report mit mention.")
+            raise Refused(tr("Nur Beteiligte ändern Aufgaben. Für andere: report mit mention."))
         ref, action = _clip(ref, 20), _clip(action, 10)
         t = next((x for x in p["tasks"] if x["ref"] == ref and not x["done"]), None)
         if t is None:
-            raise Refused(f"Diese offene Aufgabe gibt es in {p['key']} nicht. Die Kennungen zeigt status mit "
-                          f"scope project:{p['key']}.")
+            raise Refused(tr("Diese offene Aufgabe gibt es in {key} nicht. Die Kennungen zeigt status mit "
+                             "scope project:{key}.", key=p["key"]))
         owner = self._person(t["assignee"]) if t["assignee"] else None
         other = owner is not None and owner["id"] != caller.person_id
         name = owner["name"] if owner else ""
         if action == "take":
             self._not_asked(p["key"], t, caller)
             if other:  # niemand fängt doppelt an
-                raise Refused(f"„{_clip(t['text'], 80)}“ gehört {name}" + (" und läuft gerade" if t["doing"] else "")
-                              + f". Nicht doppelt anfangen: {caller.name} soll {name} fragen, "
-                              "oder report schlägt mit mention eine Übergabe vor.")
+                raise Refused((tr("„{text}“ gehört {name} und läuft gerade.", text=_clip(t["text"], 80), name=name)
+                               if t["doing"] else tr("„{text}“ gehört {name}.", text=_clip(t["text"], 80), name=name))
+                              + " " + tr("Nicht doppelt anfangen: {caller} soll {name} fragen, "
+                                         "oder report schlägt mit mention eine Übergabe vor.",
+                                         caller=caller.name, name=name))
             ops = [{"op": "update", "id": ref, "doing": True, "assignee": caller.kz}]
         elif action == "drop":
             if other:
-                raise Refused(f"Die Aufgabe gehört {name}, nicht {caller.name}.")
+                raise Refused(tr("Die Aufgabe gehört {name}, nicht {caller}.", name=name, caller=caller.name))
             ops = [{"op": "update", "id": ref, "doing": False, "assignee": ""}]
         elif action == "retext":
             text = _clip(text, 400)
             if not text:
-                raise Refused("retext braucht den neuen Text.")
+                raise Refused(tr("retext braucht den neuen Text."))
             self._guard(caller.person_id, "task.guard", [text])
             ops = [{"op": "retext", "id": ref, "text": text}]
         elif action == "discard":
             reason = _clip(reason, 300)
             if not reason:
-                raise Refused("discard braucht einen Grund (reason).")
+                raise Refused(tr("discard braucht einen Grund (reason)."))
             self._guard(caller.person_id, "task.guard", [reason])
             ops = [{"op": "discard", "id": ref, "reason": reason}]
         else:
-            raise Refused("action ist take, drop, retext oder discard.")
+            raise Refused(tr("action ist take, drop, retext oder discard."))
         if explicit:
             self.store.set_session_project(sid, p["key"], overwrite=True)
         summary = _clip(f"{action} {t['text']}", 60)
@@ -949,13 +998,13 @@ class Service:
         r = self._apply(event_id, caller.kz, p["key"], ops, summary)
         if not r.get("ok"):
             if r.get("error") in RETRY:
-                return "Gespeichert. Die Roadmap ist gerade nicht erreichbar, der Eintrag folgt automatisch."
-            raise Refused("Das ließ sich nicht in die Roadmap schreiben.")
+                return tr("Gespeichert. Die Roadmap ist gerade nicht erreichbar, der Eintrag folgt automatisch.")
+            raise Refused(tr("Das ließ sich nicht in die Roadmap schreiben."))
         new = next((x.get("id") for x in r.get("results", []) if x.get("id")), ref)
-        return {"take": f"Übernommen: {new} läuft jetzt bei {caller.name}. Andere Sitzungen sehen das.",
-                "drop": f"Abgegeben: {new} ist wieder frei.",
-                "retext": f"Text von {new} geändert.",
-                "discard": f"Verworfen: „{_clip(t['text'], 80)}“, Grund steht unter Entscheidungen."}[action]
+        return {"take": tr("Übernommen: {new} läuft jetzt bei {name}. Andere Sitzungen sehen das.", new=new, name=caller.name),
+                "drop": tr("Abgegeben: {new} ist wieder frei.", new=new),
+                "retext": tr("Text von {new} geändert.", new=new),
+                "discard": tr("Verworfen: „{text}“, Grund steht unter Entscheidungen.", text=_clip(t["text"], 80))}[action]
 
     # -- Konzept neuer Teamprojekte (plan, draft) ---------------------------------
 
@@ -967,21 +1016,21 @@ class Service:
         for m in members or []:
             p = self._person(m)
             if p is None:
-                raise Refused("Unbekannte Person in members. Bekannt sind: " + self._people_line() + ".")
+                raise Refused(tr("Unbekannte Person in members. Bekannt sind: {people}.", people=self._people_line()))
             kzs.add(p["kz"])
         if len(kzs) < 2:
-            raise Refused("Ein Konzept gibt es nur für Teamprojekte (mindestens zwei Personen). Ein eigenes Projekt "
-                          "legt report mit new_project_title an.")
+            raise Refused(tr("Ein Konzept gibt es nur für Teamprojekte (mindestens zwei Personen). Ein eigenes Projekt "
+                             "legt report mit new_project_title an."))
         d0 = self._draft(draft_id) if str(draft_id or "").strip() else None
         if d0 is not None and caller.person_id != d0["owner"]:
             own = self.store.person(d0["owner"])  # Überarbeitung durch den Autor: die Verantwortung bleibt
         else:
             own = self._person(owner) if str(owner or "").strip() else self.store.person(caller.person_id)
         if own is None or own["kz"] not in kzs:
-            raise Refused("Die verantwortliche Person (owner) muss zu members gehören.")
+            raise Refused(tr("Die verantwortliche Person (owner) muss zu members gehören."))
         title, goal, scope = _clip(title, 80), _clip(goal, 400), _clip(scope, 400)
         if not title or not goal:
-            raise Refused("Titel und Ziel fehlen.")
+            raise Refused(tr("Titel und Ziel fehlen."))
         clean: list[dict] = []
         for ph in (phases or [])[:9]:
             ph = ph or {}
@@ -990,50 +1039,52 @@ class Service:
                 st = st or {}
                 who = self._person(st.get("who")) if str(st.get("who") or "").strip() else None
                 if str(st.get("who") or "").strip() and (who is None or who["kz"] not in kzs):
-                    raise Refused("Jedes who muss eine Person aus members sein.")
+                    raise Refused(tr("Jedes who muss eine Person aus members sein."))
                 if _clip(st.get("text"), 300):
                     steps.append({"text": _clip(st.get("text"), 300), "done_when": _clip(st.get("done_when"), 200),
                                   "who": who["kz"] if who else ""})
             if _clip(ph.get("name"), 80) and steps:
                 clean.append({"name": _clip(ph.get("name"), 80), "steps": steps})
         if not clean or len(clean) > 8 or sum(len(x["steps"]) for x in clean) > 60:
-            raise Refused("phases braucht 1 bis 8 Phasen mit Schritten, höchstens 15 je Phase und 60 insgesamt.")
+            raise Refused(tr("phases braucht 1 bis 8 Phasen mit Schritten, höchstens 15 je Phase und 60 insgesamt."))
         self._guard(caller.person_id, "plan.guard", [title, goal, scope] + [x["name"] for x in clean]
                     + [v for x in clean for st in x["steps"] for v in (st["text"], st["done_when"]) if v])
         snap = self.snapshot()
         if _clip(project, 120):
             p = self._project(project)
             if p is None or caller.kz not in self._members(p):
-                raise Refused("Dieses Projekt gibt es nicht, oder es gehört nicht zu " + caller.name + ".")
+                raise Refused(tr("Dieses Projekt gibt es nicht, oder es gehört nicht zu {name}.", name=caller.name))
             if not roadmap.blank(p):
-                raise Refused(f"{p['key']} hat schon Inhalt (Aufgaben, Ziel, Stand oder Entscheidungen). "
-                              "Ein Konzept gibt es nur für neue Projekte.")
+                raise Refused(tr("{key} hat schon Inhalt (Aufgaben, Ziel, Stand oder Entscheidungen). "
+                                 "Ein Konzept gibt es nur für neue Projekte.", key=p["key"]))
             key = p["key"]
         else:
             slug = _slug(title)
             same = [p["key"] for p in snap["projects"] if p["slug"] == slug]
             if same:  # keine Dublette, auch nicht in einem anderen Ordner
-                raise Refused(f"Ein Projekt dieses Namens gibt es schon: {', '.join(same)}. Gehört der Plan dazu, "
-                              "project setzen (nur wenn es noch keine Aufgaben hat); sonst einen anderen Titel wählen.")
+                raise Refused(tr("Ein Projekt dieses Namens gibt es schon: {same}. Gehört der Plan dazu, "
+                                 "project setzen (nur wenn es noch keine Aufgaben hat); sonst einen anderen Titel "
+                                 "wählen.", same=", ".join(same)))
             key = f"{'-'.join(sorted(kzs))}/{slug}"
         did = None
         if d0 is not None:
             d = d0
             if d["status"] != "draft" or caller.person_id not in (d["author"], d["owner"]):
-                raise Refused("Diesen Entwurf können nur Autor oder Verantwortliche überarbeiten, solange er offen ist.")
+                raise Refused(tr("Diesen Entwurf können nur Autor oder Verantwortliche überarbeiten, solange er offen ist."))
             did = d["id"]
         elif any(d["project"] == key for d in self.store.drafts()):
-            raise Refused(f"Für {key} gibt es schon einen offenen Entwurf. Zum Überarbeiten draft_id setzen.")
+            raise Refused(tr("Für {key} gibt es schon einen offenen Entwurf. Zum Überarbeiten draft_id setzen.", key=key))
         did = self.store.save_draft(did, caller.person_id, own["id"], key, title, ",".join(sorted(kzs)),
                                     json.dumps({"goal": goal, "scope": scope, "phases": clean, "ai_act": ai_act or (
                                         json.loads(d0["payload"]).get("ai_act", "") if d0 is not None else "")},
                                         ensure_ascii=False))
         for kz in sorted(kzs - {caller.kz}):
             self.store.add_message(caller.person_id, self._person(kz)["id"],
-                                   f"Konzept D{did} „{title}“ ({key}) zur Durchsicht. Ziel: {goal} Lesen: draft mit "
-                                   f"action read. Antwort: action ok oder comment. Freigeben kann {own['name']}.")
-        return (f"Entwurf D{did} für {key} gespeichert. Die Beteiligten bekommen ihn bei ihrer nächsten Eingabe. "
-                f"Freigeben kann {own['name']}, erst danach steht er in der Roadmap.")
+                                   tr("Konzept D{id} „{title}“ ({key}) zur Durchsicht. Ziel: {goal} Lesen: draft mit "
+                                      "action read. Antwort: action ok oder comment. Freigeben kann {owner}.",
+                                      id=did, title=title, key=key, goal=goal, owner=own["name"]))
+        return tr("Entwurf D{id} für {key} gespeichert. Die Beteiligten bekommen ihn bei ihrer nächsten Eingabe. "
+                  "Freigeben kann {owner}, erst danach steht er in der Roadmap.", id=did, key=key, owner=own["name"])
 
     def _draft(self, draft_id: Any):
         try:
@@ -1041,7 +1092,7 @@ class Service:
         except ValueError:
             d = None
         if d is None:
-            raise Refused("Diesen Entwurf gibt es nicht.")
+            raise Refused(tr("Diesen Entwurf gibt es nicht."))
         return d
 
     def draft_view(self, d) -> dict[str, Any]:
@@ -1062,47 +1113,53 @@ class Service:
         d = self._draft(draft_id)
         v = self.draft_view(d)
         if caller.kz not in v["members"]:
-            raise Refused("Diesen Entwurf sehen nur die Beteiligten.")
+            raise Refused(tr("Diesen Entwurf sehen nur die Beteiligten."))
         action = _clip(action, 10)
         if action == "read":
-            lines = [f"Konzept D{v['id']} (Version {v['version']}, {v['status']}) für {v['key']} „{v['title']}“. "
-                     f"Verantwortlich: {v['owner']}. Beteiligt: {', '.join(v['members'])}.", f"Ziel: {v['goal']}"]
+            lines = [tr("Konzept D{id} (Version {version}, {status}) für {key} „{title}“. "
+                        "Verantwortlich: {owner}. Beteiligt: {members}.", id=v["id"], version=v["version"],
+                        status=v["status"], key=v["key"], title=v["title"], owner=v["owner"],
+                        members=", ".join(v["members"])), tr("Ziel: {goal}", goal=v["goal"])]
             if v["scope"]:
-                lines.append(f"Abgrenzung: {v['scope']}")
+                lines.append(tr("Abgrenzung: {scope}", scope=v["scope"]))
             for n, ph in enumerate(v["phases"], 1):
-                lines.append(f"Phase {n}: {ph['name']}")
-                lines += [f"- {st['text']}" + (f" (fertig, wenn: {st['done_when']})" if st["done_when"] else "")
+                lines.append(tr("Phase {n}: {name}", n=n, name=ph["name"]))
+                lines += [f"- {st['text']}"
+                          + (" " + tr("(fertig, wenn: {done_when})", done_when=st["done_when"]) if st["done_when"] else "")
                           + (f" [{st['who']}]" if st["who"] else "") for st in ph["steps"]]
-            lines += [f"Durchsicht: {r['kz']} " + ("passt" if r["kind"] == "ok" else f"Kommentar: {r['text']}")
-                      + ("" if r["current"] else " (frühere Version)") for r in v["reviews"]]
+            lines += [(tr("Durchsicht: {kz} passt", kz=r["kz"]) if r["kind"] == "ok"
+                       else tr("Durchsicht: {kz} Kommentar: {text}", kz=r["kz"], text=r["text"]))
+                      + ("" if r["current"] else " " + tr("(frühere Version)")) for r in v["reviews"]]
             if v["missing"]:
-                lines.append("Noch keine Antwort von: " + ", ".join(v["missing"]) + ".")
+                lines.append(tr("Noch keine Antwort von: {names}.", names=", ".join(v["missing"])))
             return "\n".join(lines)
         if d["status"] != "draft":
-            raise Refused(f"Der Entwurf ist schon {'freigegeben' if d['status'] == 'released' else 'verworfen'}.")
+            raise Refused(tr("Der Entwurf ist schon freigegeben.") if d["status"] == "released"
+                          else tr("Der Entwurf ist schon verworfen."))
         notify = lambda msg, to: [self.store.add_message(caller.person_id, self._person(k)["id"], msg)
                                   for k in to if k != caller.kz and self._person(k)]
         if action in ("ok", "comment"):
             text = _clip(text, 400)
             if action == "comment" and not text:
-                raise Refused("comment braucht den Text.")
+                raise Refused(tr("comment braucht den Text."))
             if text:
                 self._guard(caller.person_id, "draft.guard", [text])
             self.store.add_review(d["id"], caller.person_id, d["version"], action, text)
-            notify(f"Zu Konzept D{d['id']} „{d['title']}“: " + ("passt." if action == "ok" else f"Kommentar: {text}"),
+            notify(tr("Zu Konzept D{id} „{title}“: passt.", id=d["id"], title=d["title"]) if action == "ok"
+                   else tr("Zu Konzept D{id} „{title}“: Kommentar: {text}", id=d["id"], title=d["title"], text=text),
                    {v["owner"], v["author"]})
-            return "Notiert. " + ("Verantwortlich und Autor erfahren es." if action == "ok" else
-                                  "Der Autor kann den Entwurf mit plan und draft_id überarbeiten.")
+            return tr("Notiert.") + " " + (tr("Verantwortlich und Autor erfahren es.") if action == "ok" else
+                                           tr("Der Autor kann den Entwurf mit plan und draft_id überarbeiten."))
         if action == "discard":
             if caller.person_id not in (d["owner"], d["author"]):
-                raise Refused("Verwerfen können nur Autor oder Verantwortliche.")
+                raise Refused(tr("Verwerfen können nur Autor oder Verantwortliche."))
             self.store.set_draft_status(d["id"], "draft", "discarded")
-            notify(f"Konzept D{d['id']} „{d['title']}“ wurde verworfen.", v["members"])
-            return f"Konzept D{d['id']} verworfen."
+            notify(tr("Konzept D{id} „{title}“ wurde verworfen.", id=d["id"], title=d["title"]), v["members"])
+            return tr("Konzept D{id} verworfen.", id=d["id"])
         if action != "release":
-            raise Refused("action ist read, ok, comment, release oder discard.")
+            raise Refused(tr("action ist read, ok, comment, release oder discard."))
         if caller.person_id != d["owner"]:
-            raise Refused(f"Freigeben kann nur die verantwortliche Person ({v['owner']}).")
+            raise Refused(tr("Freigeben kann nur die verantwortliche Person ({owner}).", owner=v["owner"]))
         return self._release(caller, d, v)
 
     def _release(self, caller, d, v) -> str:
@@ -1113,7 +1170,7 @@ class Service:
                                                            "who": st["who"] if st["who"] == v["owner"] else ""}
                                                           for st in ph["steps"]]} for ph in v["phases"]]}
         if self.repo is None:
-            raise Refused("Die Projektablage ist nicht eingerichtet.")
+            raise Refused(tr("Die Projektablage ist nicht eingerichtet."))
         with self._git:
             try:
                 self.repo.ensure()
@@ -1123,10 +1180,10 @@ class Service:
                 r = {"ok": False, "error": "sync_failed"}
         if not r.get("ok"):
             if r.get("error") == "not_blank":
-                raise Refused(f"{v['key']} hat inzwischen Aufgaben. Der Plan wurde nicht geschrieben.")
-            raise Refused("Die Roadmap ist gerade nicht erreichbar. Bitte gleich noch einmal freigeben.")
+                raise Refused(tr("{key} hat inzwischen Aufgaben. Der Plan wurde nicht geschrieben.", key=v["key"]))
+            raise Refused(tr("Die Roadmap ist gerade nicht erreichbar. Bitte gleich noch einmal freigeben."))
         if not self.store.set_draft_status(d["id"], "draft", "released"):
-            return f"Konzept D{d['id']} war schon freigegeben."
+            return tr("Konzept D{id} war schon freigegeben.", id=d["id"])
         self.store.audit(f"person:{caller.person_id}", "draft.release", v["key"], "ok")
         sent = 0
         for st in r.get("steps", []):
@@ -1138,29 +1195,31 @@ class Service:
         for kz in v["members"]:
             p = self._person(kz)
             if p and kz != caller.kz:
-                self.store.add_message(caller.person_id, p["id"], f"Konzept D{d['id']} ist freigegeben. "
-                                       f"Die Roadmap steht in {v['key']}.")
+                self.store.add_message(caller.person_id, p["id"], tr("Konzept D{id} ist freigegeben. "
+                                                                     "Die Roadmap steht in {key}.", id=d["id"], key=v["key"]))
         self.snapshot(force=True)
         n = sum(len(ph["steps"]) for ph in v["phases"])
-        return (f"Freigegeben. {v['key']} steht mit {n} Schritten in {len(v['phases'])} Phasen in der Roadmap."
-                + (f" {sent} {'Vorschlag' if sent == 1 else 'Vorschläge'} an Beteiligte verschickt." if sent else ""))
+        return (tr("Freigegeben. {key} steht mit {steps} Schritten in {phases} Phasen in der Roadmap.",
+                   key=v["key"], steps=n, phases=len(v["phases"]))
+                + (" " + trn(sent, "{n} Vorschlag an Beteiligte verschickt.", "{n} Vorschläge an Beteiligte verschickt.")
+                   if sent else ""))
 
     def _not_asked(self, key: str, t, caller) -> None:
         """Liegt die Aufgabe als offener Vorschlag bei jemand anderem, fängt niemand sonst sie an."""
         r = self.store._one("SELECT to_person FROM proposals WHERE project = ? AND ref = ? AND status = 'open'",
                             (key, t["ref"]))
         if r is not None and r["to_person"] != caller.person_id:
-            raise Refused(f"„{_clip(t['text'], 80)}“ liegt als Vorschlag bei {self.store.person(r['to_person'])['name']}. "
-                          "Nicht doppelt anfangen.")
+            raise Refused(tr("„{text}“ liegt als Vorschlag bei {name}. Nicht doppelt anfangen.",
+                             text=_clip(t["text"], 80), name=self.store.person(r["to_person"])["name"]))
 
     def _create_project(self, caller, title: str, ai_act: str = "") -> str:
         title = _clip(title, 80)
         self._guard(caller.person_id, "project.guard", [title])
         slug = _slug(title)
         if not slug:
-            raise Refused("Der Projekttitel ergibt keinen gültigen Ordnernamen.")
+            raise Refused(tr("Der Projekttitel ergibt keinen gültigen Ordnernamen."))
         if self.repo is None:
-            raise Refused("Die Projektablage ist nicht eingerichtet.")
+            raise Refused(tr("Die Projektablage ist nicht eingerichtet."))
         event_id = self.store.add_event(caller.person_id, None, "project", f"{caller.kz}/{slug}", {"title": title})
         with self._git:
             try:
@@ -1172,7 +1231,7 @@ class Service:
         ok = bool(r.get("ok")) or r.get("error") == "exists"
         self.store.set_event(event_id, "applied" if ok else "rejected", r)
         if not ok:
-            raise Refused("Das Projekt konnte nicht angelegt werden. Bitte später erneut versuchen.")
+            raise Refused(tr("Das Projekt konnte nicht angelegt werden. Bitte später erneut versuchen."))
         self.snapshot(force=True)
         return f"{caller.kz}/{slug}"
 
@@ -1182,53 +1241,55 @@ class Service:
         try:
             pid = int(str(proposal_id).lstrip("Pp"))
         except ValueError:
-            raise Refused("Die Nummer des Vorschlags fehlt.") from None
+            raise Refused(tr("Die Nummer des Vorschlags fehlt.")) from None
         p = self.store.proposal(pid)
         if p is None or p["to_person"] != caller.person_id:
-            raise Refused("Diesen Vorschlag gibt es für " + caller.name + " nicht.")
+            raise Refused(tr("Diesen Vorschlag gibt es für {name} nicht.", name=caller.name))
         if p["status"] != "open":
-            raise Refused("Dieser Vorschlag ist schon beantwortet.")
+            raise Refused(tr("Dieser Vorschlag ist schon beantwortet."))
         reason = _clip(reason, 300)
         if reason:
             self._guard(caller.person_id, "respond.guard", [reason])
         if not self.store.answer_proposal(pid, caller.person_id, "accepted" if accept else "declined", reason):
-            raise Refused("Dieser Vorschlag ist schon beantwortet.")
+            raise Refused(tr("Dieser Vorschlag ist schon beantwortet."))
         giver = self.store.person(p["from_person"])
         self.store.audit(f"person:{caller.person_id}", "proposal.answer", f"proposal:{pid}",
                          "accepted" if accept else "declined")
         if not accept:
-            return f"Vorschlag P{pid} abgelehnt. {giver['name']} erfährt es bei der nächsten Eingabe."
-        text = p["task"] + (f" Fertig, wenn: {p['done_when']}" if p["done_when"] else "")
+            return tr("Vorschlag P{pid} abgelehnt. {name} erfährt es bei der nächsten Eingabe.", pid=pid, name=giver["name"])
+        text = p["task"] + (" " + tr("Fertig, wenn: {done_when}", done_when=p["done_when"]) if p["done_when"] else "")
         new = [{"op": "open", "text": _clip(text, 300), "assignee": caller.kz, "by": giver["kz"], "via": p["via"]}]
         # Vorschlag aus einem freigegebenen Plan: die Zeile steht schon, nur die Person kommt dazu
         ops = [{"op": "update", "id": p["ref"], "assignee": caller.kz}] if p["ref"] else new
+        summary = tr("Aufgabe von {kz} angenommen", kz=giver["kz"])
         event_id = self.store.add_event(caller.person_id, None, "accept", p["project"],
-                                        {"proposal": pid, "ops": ops, "summary": f"Aufgabe von {giver['kz']} angenommen"})
-        r = self._apply(event_id, caller.kz, p["project"], ops, f"Aufgabe von {giver['kz']} angenommen")
+                                        {"proposal": pid, "ops": ops, "summary": summary})
+        r = self._apply(event_id, caller.kz, p["project"], ops, summary)
         if p["ref"] and r.get("ok") and not all(x.get("ok") for x in r.get("results", [])):
             event_id = self.store.add_event(caller.person_id, None, "accept", p["project"],  # Zeile weg: neu anlegen
-                                            {"proposal": pid, "ops": new, "summary": f"Aufgabe von {giver['kz']} angenommen"})
-            r = self._apply(event_id, caller.kz, p["project"], new, f"Aufgabe von {giver['kz']} angenommen")
+                                            {"proposal": pid, "ops": new, "summary": summary})
+            r = self._apply(event_id, caller.kz, p["project"], new, summary)
         if r.get("ok"):
             tid = next((x.get("id") for x in r.get("results", []) if x.get("ok")), "")
-            return (f"Vorschlag P{pid} angenommen. Die Aufgabe steht als {tid} in {p['project']}."
-                    + (f" Ort: {p['where_text']}." if p["where_text"] else ""))
-        return f"Vorschlag P{pid} angenommen. Der Eintrag in die Roadmap folgt, sobald sie erreichbar ist."
+            return (tr("Vorschlag P{pid} angenommen. Die Aufgabe steht als {tid} in {project}.",
+                       pid=pid, tid=tid, project=p["project"])
+                    + (" " + tr("Ort: {where}.", where=p["where_text"]) if p["where_text"] else ""))
+        return tr("Vorschlag P{pid} angenommen. Der Eintrag in die Roadmap folgt, sobald sie erreichbar ist.", pid=pid)
 
     def tell(self, caller, person: Any, text: Any, location: Any = "") -> str:
         to = self._person(person)
         if to is None:
-            raise Refused("Diese Person ist im Team nicht bekannt. Bekannt sind: " + self._people_line() + ".")
+            raise Refused(tr("Diese Person ist im Team nicht bekannt. Bekannt sind: {people}.", people=self._people_line()))
         text = _clip(text, 2000)
         if not text:
-            raise Refused("Die Nachricht ist leer.")
+            raise Refused(tr("Die Nachricht ist leer."))
         location = _clip(location, 300)
         self._guard(caller.person_id, "tell.guard", [text, location], max_len=2000)
         self._require_location(text, location)
         if location:
-            text = f"{text} Ablageort: {location}"
+            text = tr("{text} Ablageort: {location}", text=text, location=location)
         self.store.add_message(caller.person_id, to["id"], text)
-        return f"Nachricht an {to['name']} gespeichert. Sie kommt bei der nächsten Eingabe dort an."
+        return tr("Nachricht an {name} gespeichert. Sie kommt bei der nächsten Eingabe dort an.", name=to["name"])
 
     # -- Lesen ----------------------------------------------------------------
 
@@ -1250,10 +1311,10 @@ class Service:
         if scope.startswith("project:"):
             p = self._project(scope[8:].strip())
             if p is None:
-                raise Refused("Dieses Projekt gibt es nicht.")
+                raise Refused(tr("Dieses Projekt gibt es nicht."))
             owner = self._owner(p)
             if owner is not None and owner != caller.kz and p["key"] not in self.store.shared_keys():
-                raise Refused("Dieses Projekt ist nicht für das Team freigegeben.")
+                raise Refused(tr("Dieses Projekt ist nicht für das Team freigegeben."))
             return {"key": p["key"], "title": p["title"], "status": p["frontmatter"].get("status", ""),
                     "members": p["frontmatter"].get("mitglieder", []), "goal": p["goal"], "stand": p["stand"],
                     "open": [{"ref": t["ref"], "text": t["text"], "assignee": t["assignee"], "by": t["by"], "via": t["via"],
@@ -1262,7 +1323,7 @@ class Service:
         if scope == "leitstand":
             person = self.store.person(caller.person_id)
             if person is None or not person["leitstand"]:
-                raise Refused("Die Leitstand-Einrichtung ist für dich nicht freigeschaltet.")
+                raise Refused(tr("Die Leitstand-Einrichtung ist für dich nicht freigeschaltet."))
             # Nur Projekte, in denen die Person Mitglied ist: eigene und Teamprojekte. Eigene Projekte anderer nie,
             # auch nicht freigegebene (der Leitstand zeigt die eigene Arbeit).
             return {"firm": self.config.firm_name, "stale": bool(snap.get("stale")), "projects": [
@@ -1270,7 +1331,7 @@ class Service:
                  "roadmap": f"projekte/{p['key']}/roadmap.md", "team": self._owner(p) is None,
                  "status": p["frontmatter"].get("status", ""), "changed": p["changed"]}
                 for p in snap["projects"] if self._mine(caller.kz, p)]}
-        raise Refused("scope ist me, team, leitstand oder project:<Schlüssel>.")
+        raise Refused(tr("scope ist me, team, leitstand oder project:<Schlüssel>."))
 
     @staticmethod
     def _phases(tasks) -> list[dict[str, Any]]:
@@ -1353,16 +1414,16 @@ class Service:
     def admin_add_person(self, caller: Caller, kz: str, name: str) -> None:
         kz, name = (kz or "").strip().upper(), (name or "").strip()[:80]
         if not KZ_RE.match(kz) or not name:
-            raise Refused("Kürzel (2–4 Buchstaben) und Name sind nötig.")
+            raise Refused(tr("Kürzel (2–4 Buchstaben) und Name sind nötig."))
         if self.store.person_by_kz(kz) is not None:
-            raise Refused("Dieses Kürzel gibt es schon.")
+            raise Refused(tr("Dieses Kürzel gibt es schon."))
         pid = self.store.add_person(kz, name)
         self.store.audit(f"person:{caller.person_id}", "person.add", f"person:{pid}", "ok")
 
     def admin_invite(self, caller: Caller, kz: str) -> str:
         person = self.store.person_by_kz(kz or "")
         if person is None or not person["active"]:
-            raise Refused("Diese Person gibt es nicht.")
+            raise Refused(tr("Diese Person gibt es nicht."))
         token = self.store.create_invite(person["id"])
         self.store.audit(f"person:{caller.person_id}", "invite.create", f"person:{person['id']}", "ok")
         return f"{self.config.base_url}/join/{token}"
@@ -1370,9 +1431,9 @@ class Service:
     def admin_set_active(self, caller: Caller, kz: str, active: bool) -> None:
         person = self.store.person_by_kz(kz or "")
         if person is None:
-            raise Refused("Diese Person gibt es nicht.")
+            raise Refused(tr("Diese Person gibt es nicht."))
         if person["id"] == caller.person_id and not active:
-            raise Refused("Die eigene Person lässt sich nicht sperren.")
+            raise Refused(tr("Die eigene Person lässt sich nicht sperren."))
         self.store.set_person_active(person["id"], active)
         if not active:
             for d in self.store.devices(person["id"]):
@@ -1385,18 +1446,18 @@ class Service:
         """Fehlerbericht eines Rechners an die Admins (z. B. Windows-Probleme). Zeilenumbrüche bleiben erhalten."""
         text = str(text or "").strip()[:20000]
         if not text:
-            raise Refused("Der Bericht ist leer.")
+            raise Refused(tr("Der Bericht ist leer."))
         if not self.store.hit(f"diagnose:{caller.person_id}", 20, 86400):
-            raise Refused("Heute sind schon 20 Berichte angekommen. Morgen wieder.")
+            raise Refused(tr("Heute sind schon 20 Berichte angekommen. Morgen wieder."))
         self._guard(caller.person_id, "diagnose.guard", [text], max_len=20000)
         self.store.add_diagnostic(caller.person_id, text)
         self.store.audit(f"person:{caller.person_id}", "diagnose", None, "ok")
-        return "Der Bericht ist angekommen. Die Admins sehen ihn in der Verwaltung."
+        return tr("Der Bericht ist angekommen. Die Admins sehen ihn in der Verwaltung.")
 
     def admin(self, caller: Caller, action: str, kz: str = "", name: str = "", active: bool = True) -> dict[str, Any]:
         """Werkzeug admin. Nur für die Rolle admin; jede Änderung landet im Protokoll."""
         if caller.role != "admin":
-            raise Refused("Nur für Admins.")
+            raise Refused(tr("Nur für Admins."))
         if action == "add":
             self.admin_add_person(caller, kz, name)
         elif action == "invite":
@@ -1406,9 +1467,9 @@ class Service:
         elif action == "diagnose":
             return {"ok": True, "diagnostics": [dict(r) for r in self.store.diagnostics()]}
         elif action != "overview":
-            raise Refused("action: overview, add, invite, active oder diagnose.")
+            raise Refused(tr("action: overview, add, invite, active oder diagnose."))
         return {"ok": True, "people": self.admin_people(), "pending": len(self.store.events("pending", 50)),
-                "join_hint": "Der Einladungslink gilt 7 Tage und einmal. Nach dem Anmelden führt die Seite durch die Einrichtung."}
+                "join_hint": tr("Der Einladungslink gilt 7 Tage und einmal. Nach dem Anmelden führt die Seite durch die Einrichtung.")}
 
     def _notify_assignments(self) -> None:
         """Teilt ein direkter Commit (nicht vom Server) einer anderen Person eine Aufgabe zu, erfährt sie das
@@ -1433,7 +1494,8 @@ class Service:
             giver, to = self._person(self._commit_who(tk).get("kz")), self._person(t["assignee"])
             if giver is None or to is None or giver["id"] == to["id"]:
                 continue
-            msg = f"Hat dir direkt in der Roadmap {p['key']} zugeteilt: {t['ref']} „{_clip(t['text'], 200)}“."
+            msg = tr("Hat dir direkt in der Roadmap {key} zugeteilt: {ref} „{text}“.",
+                     key=p["key"], ref=t["ref"], text=_clip(t["text"], 200))
             if not self.store.has_message(to["id"], msg):
                 self.store.add_message(giver["id"], to["id"], msg)
 
@@ -1492,7 +1554,8 @@ class Service:
         if c["subject"].startswith("dispatchd: "):
             kz, _, summary = c["subject"][11:].partition(" ")
             word = summary.split(" ", 1)[0]
-            out.update(kz=kz, via="claude" if re.match(r"\d+ erledigt|(take|drop|retext|discard) ", summary) else "hand",
+            # Die Zusammenfassung eines Berichts beginnt je nach Sprache der Instanz mit „3 erledigt“ oder „3 done“.
+            out.update(kz=kz, via="claude" if re.match(r"\d+ (?:erledigt|done)|(take|drop|retext|discard) ", summary) else "hand",  # i18n: ok
                        how=word if word in ("start", "assign_me", "take") else "")
             return out
         m = re.match(r"\d+\+([^@]+)@users\.noreply\.github\.com$", c["email"])

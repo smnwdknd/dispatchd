@@ -6,6 +6,19 @@
   const DONE_SHOWN = 10;
   const OPEN_SHOWN = 40;
 
+  /* Sprache: Deutsch steht im Code, Englisch kommt aus window.DISPATCHD_EN (static/en.js, nur bei lang="en" geladen).
+     tr('Text {name}', { name }) ersetzt Platzhalter wörtlich; fehlt ein Eintrag, gilt der deutsche Text. */
+  const EN = document.documentElement.lang === 'en';
+  const CAT = (EN && window.DISPATCHD_EN) || null;
+  const own = Object.prototype.hasOwnProperty;
+  function tr(text, values) {
+    let s = CAT && own.call(CAT, text) ? CAT[text] : text.split('|')[0];  // „Ziel|audit“: gleiches Wort, andere Bedeutung
+    if (values) s = s.replace(/\{(\w+)\}/g, (m, k) => (own.call(values, k) ? String(values[k]) : m));
+    return s;
+  }
+  // Einzahl oder Mehrzahl; {n} ist die Zahl, sofern values sie nicht überschreibt.
+  function trn(n, one, many, values) { return tr(n === 1 ? one : many, Object.assign({ n }, values)); }
+
   const S = {
     state: null,
     admin: null,
@@ -126,7 +139,7 @@
   const fmtCache = new Map();
   function fmt(key, opts) {
     const k = key + '|' + tz();
-    if (!fmtCache.has(k)) fmtCache.set(k, new Intl.DateTimeFormat(key.startsWith('day') ? 'en-CA' : 'de-DE', Object.assign({ timeZone: tz() }, opts)));
+    if (!fmtCache.has(k)) fmtCache.set(k, new Intl.DateTimeFormat(key.startsWith('day') ? 'en-CA' : (EN ? 'en-US' : 'de-DE'), Object.assign({ timeZone: tz() }, opts, EN ? { hourCycle: 'h23' } : null)));
     return fmtCache.get(k);
   }
   function parse(iso) { const d = new Date(iso); return isNaN(d) ? null : d; }
@@ -149,21 +162,34 @@
     const dow = new Date(key + 'T12:00:00Z').getUTCDay();
     return shiftDay(key, (7 - dow) % 7);
   }
-  const longDay = new Intl.DateTimeFormat('de-DE', { weekday: 'long', day: 'numeric', month: 'long', timeZone: 'UTC' });
-  const shortDay = new Intl.DateTimeFormat('de-DE', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC' });
-  function dayName(key, short) {
-    if (!key) return '';
+  // Datumsformat: Deutsch über Intl; Englisch "Tue, 20 Oct" / "20 October 2026" aus festen Teilen (gleiche Monatskürzel überall).
+  function dateFmt(opts, order) {
+    const o = Object.assign({ timeZone: 'UTC' }, opts);
+    if (!EN) return new Intl.DateTimeFormat('de-DE', o);
+    const f = new Intl.DateTimeFormat('en-US', o);
+    return { format: (d) => { const p = {}; for (const x of f.formatToParts(d)) p[x.type] = x.value; return order(p); } };
+  }
+  const longDay = dateFmt({ weekday: 'long', day: 'numeric', month: 'long' }, (p) => p.weekday + ', ' + p.day + ' ' + p.month);
+  const shortDay = dateFmt({ weekday: 'short', day: 'numeric', month: 'short' }, (p) => p.weekday + ', ' + p.day + ' ' + p.month);
+  // Heute, Gestern, Morgen als Schlüssel (sprachunabhängig), sonst null.
+  function relDay(key) {
     if (key === todayKey()) return 'Heute';
     if (key === shiftDay(todayKey(), -1)) return 'Gestern';
     if (key === shiftDay(todayKey(), 1)) return 'Morgen';
+    return null;
+  }
+  function dayName(key, short) {
+    if (!key) return '';
+    const rel = relDay(key);
+    if (rel) return tr(rel);
     return (short ? shortDay : longDay).format(new Date(key + 'T12:00:00Z'));
   }
-  const weekdayOnly = new Intl.DateTimeFormat('de-DE', { weekday: 'long', timeZone: 'UTC' });
-  const dateOnly = new Intl.DateTimeFormat('de-DE', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
-  const dateShort = new Intl.DateTimeFormat('de-DE', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+  const weekdayOnly = dateFmt({ weekday: 'long' }, (p) => p.weekday);
+  const dateOnly = dateFmt({ day: 'numeric', month: 'long', year: 'numeric' }, (p) => p.day + ' ' + p.month + ' ' + p.year);
+  const dateShort = dateFmt({ day: 'numeric', month: 'short', year: 'numeric' }, (p) => p.day + ' ' + p.month + ' ' + p.year);
   function dayTitle(key) {
-    const n = dayName(key);
-    return (n === 'Heute' || n === 'Gestern' || n === 'Morgen') ? n : weekdayOnly.format(new Date(key + 'T12:00:00Z'));
+    const rel = relDay(key);
+    return rel ? tr(rel) : weekdayOnly.format(new Date(key + 'T12:00:00Z'));
   }
   function when(iso) {
     if (!iso) return '';
@@ -171,17 +197,18 @@
   }
   function daysSince(n) {
     if (n == null) return null;
-    if (n <= 0) return 'seit heute offen';
-    if (n === 1) return 'seit gestern offen';
-    return 'seit ' + n + ' Tagen offen';
+    if (n <= 0) return tr('seit heute offen');
+    if (n === 1) return tr('seit gestern offen');
+    return tr('seit {n} Tagen offen', { n });
   }
   function dueText(due) {
     if (!due) return null;
     const key = String(due).slice(0, 10);
     const today = todayKey();
-    if (key < today) return { text: 'Termin ' + dayName(key, true), late: true, tone: 'danger', word: 'überfällig' };
-    if (key <= shiftDay(today, 3)) return { text: 'Termin ' + dayName(key, true), late: false, tone: 'warn', word: key === today ? null : 'bald fällig' };
-    return { text: 'Termin ' + dayName(key, true), late: false, tone: null, word: null };
+    const text = tr('Termin {day}', { day: dayName(key, true) });
+    if (key < today) return { text, late: true, tone: 'danger', word: tr('überfällig') };
+    if (key <= shiftDay(today, 3)) return { text, late: false, tone: 'warn', word: key === today ? null : tr('bald fällig') };
+    return { text, late: false, tone: null, word: null };
   }
   function dueEl(due) {
     if (!due) return null;
@@ -200,10 +227,10 @@
   // Herkunft: wer hat es angelegt (neu: by/via, alt: aus der git-Historie „made“) und wer hat es zugeteilt („took“).
   function firstName(kz) { return (nameOf(kz) || kz || '').split(' ')[0]; }
   function whoWord(kz, via, name) {
-    if (!kz) return name || 'jemandem';
+    if (!kz) return name || tr('jemandem');
     const mine = kz === me(), fn = firstName(kz);
-    if (via === 'claude') return mine ? 'deinem Claude' : fn + (/[sxzß]$/.test(fn) ? '’' : 's') + ' Claude';
-    return mine ? 'dir' : fn;
+    if (via === 'claude') return mine ? tr('deinem Claude') : tr(/[sxzß]$/.test(fn) ? '{name}’ Claude' : '{name}s Claude', { name: fn });
+    return mine ? tr('dir') : fn;
   }
   function source(x) {
     if (x.from) return { kz: x.from, via: x.via };       // Vorschlag
@@ -220,29 +247,43 @@
     const via = x.by ? x.via : x.made && x.made.via;  // alte Zeile: Weg aus git
     return via === 'hand' || !!(giver && giver !== owner);
   }
-  function originText(x) {
+  function unknownOrigin(x) {
     const src = source(x);
-    if (!src || (!src.kz && !src.name)) return 'Herkunft nicht erfasst';
-    let s = 'Von ' + whoWord(src.kz, src.via, src.name) + (src.at ? ', ' + when(src.at) : '');
+    return !src || (!src.kz && !src.name);
+  }
+  function originText(x) {
+    if (unknownOrigin(x)) return tr('Herkunft nicht erfasst');
+    const src = source(x);
+    const who = whoWord(src.kz, src.via, src.name);
+    let s = src.at ? tr('Von {who}, {when}', { who, when: when(src.at) }) : tr('Von {who}', { who });
     const tk = x.took;
     if (tk && tk.kz) {
       const owner = x.assignee || me();
+      let what;
       if (tk.kz === owner) {
         const self = tk.kz === me();
-        s += ' · ' + (tk.how === 'take' ? (self ? 'dein Claude hat sie für dich übernommen' : whoWord(tk.kz, 'claude') + ' hat sie übernommen')
-          : tk.how === 'start' ? (self ? 'du hast sie dir mit Starten genommen' : firstName(tk.kz) + ' hat sie mit Starten übernommen')
-          : (self ? 'du hast dich eingetragen' : firstName(tk.kz) + ' hat sich eingetragen'));
+        what = tk.how === 'take' ? (self ? tr('dein Claude hat sie für dich übernommen') : tr('{who} hat sie übernommen', { who: whoWord(tk.kz, 'claude') }))
+          : tk.how === 'start' ? (self ? tr('du hast sie dir mit Starten genommen') : tr('{name} hat sie mit Starten übernommen', { name: firstName(tk.kz) }))
+          : (self ? tr('du hast dich eingetragen') : tr('{name} hat sich eingetragen', { name: firstName(tk.kz) }));
       } else {
-        s += ' · zugeteilt von ' + whoWord(tk.kz, tk.via);
+        what = tr('zugeteilt von {who}', { who: whoWord(tk.kz, tk.via) });
       }
-      s += ', ' + when(tk.at);
+      s += ' · ' + tr('{what}, {when}', { what, when: when(tk.at) });
     }
     return s;
   }
   function originEl(x) {
     const text = originText(x), prio = isPrio(x);
-    return h('span', { class: 'origin' + (prio ? ' is-prio' : '') + (text.startsWith('Herkunft') ? ' is-unknown' : '') },
-      prio ? tag('Prio', 'tag-prio') : null, text);
+    return h('span', { class: 'origin' + (prio ? ' is-prio' : '') + (unknownOrigin(x) ? ' is-unknown' : '') },
+      prio ? tag(tr('Prio'), 'tag-prio') : null, text);
+  }
+  // Zustandswort aus dem Server („Lage“): feste Wörter und zwei Muster mit Platzhalter.
+  function stateWord(w) {
+    const wait = /^wartet auf (.+)$/.exec(w);
+    if (wait) return tr('wartet auf {names}', { names: wait[1] });
+    const rest = /^ruht seit (\d+) Tagen$/.exec(w);
+    if (rest) return tr('ruht seit {n} Tagen', { n: rest[1] });
+    return tr(w);
   }
   function projectOf(key) { return ((S.state && S.state.projects) || []).find((x) => x.key === key) || null; }
   function projectTitle(key, fallback) {
@@ -251,9 +292,8 @@
   }
   function can(fn) { return typeof api[fn] === 'function'; }
   function isAdmin() { return !!(S.state && S.state.me && S.state.me.role === 'admin') && can('admin'); }
-  function plural(n, one, many) { return n === 1 ? one : many; }
   const WORDS = ['Kein', 'Ein', 'Zwei', 'Drei', 'Vier', 'Fünf', 'Sechs', 'Sieben', 'Acht', 'Neun', 'Zehn', 'Elf', 'Zwölf'];
-  function countWord(n) { return n < WORDS.length ? WORDS[n] : String(n); }
+  function countWord(n) { return n < WORDS.length ? tr(WORDS[n]) : String(n); }
   function openProposals() {
     const fm = (S.state && S.state.for_me) || {};
     return (fm.proposals || []).filter((p) => p.status === 'open' || !p.status)
@@ -275,7 +315,7 @@
     async function read(r) { try { return await r.json(); } catch (e) { return {}; } }
     async function get(url) {
       let r;
-      try { r = await fetch(url, { headers: { accept: 'application/json' }, cache: 'no-store', credentials: 'same-origin' }); } catch (e) { throw fail(0, 'Keine Verbindung zum Server.'); }
+      try { r = await fetch(url, { headers: { accept: 'application/json' }, cache: 'no-store', credentials: 'same-origin' }); } catch (e) { throw fail(0, tr('Keine Verbindung zum Server.')); }
       const data = await read(r);
       if (!r.ok) throw fail(r.status, data.message || null);
       return data;
@@ -284,10 +324,10 @@
       let r;
       try {
         r = await fetch(url, { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json', 'x-csrf': csrf || '' }, body: JSON.stringify(body) });
-      } catch (e) { throw fail(0, 'Keine Verbindung zum Server. Versuch es gleich noch einmal.'); }
+      } catch (e) { throw fail(0, tr('Keine Verbindung zum Server. Versuch es gleich noch einmal.')); }
       const data = await read(r);
-      if (r.status === 401) throw fail(401, 'Dieses Gerät ist nicht mehr angemeldet.');
-      if (r.status === 403) throw fail(403, data.message || 'Die Sitzung ist abgelaufen. Lade die Seite neu.');
+      if (r.status === 401) throw fail(401, tr('Dieses Gerät ist nicht mehr angemeldet.'));
+      if (r.status === 403) throw fail(403, data.message || tr('Die Sitzung ist abgelaufen. Lade die Seite neu.'));
       if (!r.ok || data.ok === false) throw fail(r.status, data.message || null);
       return data;
     }
@@ -334,8 +374,8 @@
     S.focusAfter = null;
     const res = await call(fn);
     if (!res.ok && res.data.status === 401) { S.acting = false; showGate(); return res; }
-    if (res.ok) toast(res.data.message || okText || 'Gespeichert.');
-    else toast(res.data.message || 'Das hat nicht geklappt. Versuch es noch einmal.', 'error');
+    if (res.ok) toast(res.data.message || okText || tr('Gespeichert.'));
+    else toast(res.data.message || tr('Das hat nicht geklappt. Versuch es noch einmal.'), 'error');
     await load(false, true);
     S.acting = false;
     ctrls.forEach((c, i) => { c.disabled = was[i]; });
@@ -352,19 +392,19 @@
     if (old) old.remove();
     const area = h('textarea', { class: 'input prompt-text', id: 'prompt-text', readonly: 'readonly', rows: '14', spellcheck: 'false' });
     area.value = text;
-    const copy = btn([icon('done'), 'Kopieren'], { class: 'btn btn-ink' });
-    const close = btn('Schließen', { class: 'btn btn-quiet', onclick: () => dlg.close() });
+    const copy = btn([icon('done'), tr('Kopieren')], { class: 'btn btn-ink' });
+    const close = btn(tr('Schließen'), { class: 'btn btn-quiet', onclick: () => dlg.close() });
     const dlg = h('dialog', { class: 'prompt-dlg', id: 'prompt-dlg', 'aria-labelledby': 'prompt-t' },
-      h('h2', { class: 'prompt-title', id: 'prompt-t', text: 'Auftrag für deine Claude-Sitzung' }),
-      h('p', { class: 'prompt-hint', text: 'Kopier den Text und füg ihn in die Claude-Sitzung des Projekts ein. Dann weiß Claude, woran ihr arbeitet, und hakt die Aufgabe nach dem Bericht ab.' }),
-      h('label', { class: 'sr-only', for: 'prompt-text', text: 'Auftrag zu: ' + (title || '') }),
+      h('h2', { class: 'prompt-title', id: 'prompt-t', text: tr('Auftrag für deine Claude-Sitzung') }),
+      h('p', { class: 'prompt-hint', text: tr('Kopier den Text und füg ihn in die Claude-Sitzung des Projekts ein. Dann weiß Claude, woran ihr arbeitet, und hakt die Aufgabe nach dem Bericht ab.') }),
+      h('label', { class: 'sr-only', for: 'prompt-text', text: tr('Auftrag zu: {title}', { title: title || '' }) }),
       area, h('div', { class: 'prompt-actions' }, close, copy));
     copy.addEventListener('click', () => {
-      const ok = () => { toast('Auftrag kopiert. Füg ihn in die Claude-Sitzung ein.'); dlg.close(); };
+      const ok = () => { toast(tr('Auftrag kopiert. Füg ihn in die Claude-Sitzung ein.')); dlg.close(); };
       const fallback = () => {
         area.focus(); area.select();
         try { if (document.execCommand('copy')) { ok(); return; } } catch (e) { /* weiter unten */ }
-        toast('Kopieren ging nicht automatisch. Der Text ist markiert: drück jetzt ⌘C.', 'error');
+        toast(tr('Kopieren ging nicht automatisch. Der Text ist markiert: drück jetzt ⌘C.'), 'error');
       };
       try { navigator.clipboard.writeText(text).then(ok, fallback); } catch (e) { fallback(); }
     });
@@ -382,7 +422,7 @@
     toastEl.textContent = '';
     toastEl.className = 'toast is-on' + (kind === 'error' ? ' is-error' : '');
     toastEl.append(h('span', { class: 'toast-text', text }));
-    toastEl.append(btn('', { class: 'btn btn-icon toast-close', 'aria-label': 'Meldung schließen', onclick: hideToast }));
+    toastEl.append(btn('', { class: 'btn btn-icon toast-close', 'aria-label': tr('Meldung schließen'), onclick: hideToast }));
     toastEl.lastChild.append(icon('close'));
     toastTimer = setTimeout(hideToast, kind === 'error' ? 10000 : 7000);
   }
@@ -407,15 +447,15 @@
     if (button) {
       const lab = button.querySelector('.btn-text');
       const prev = lab ? lab.textContent : '';
-      if (lab) lab.textContent = ok ? 'Kopiert' : 'Nicht kopiert';
+      if (lab) lab.textContent = ok ? tr('Kopiert') : tr('Nicht kopiert');
       button.classList.toggle('is-done', ok);
       setTimeout(() => { if (lab) lab.textContent = prev; button.classList.remove('is-done'); }, 2000);
     }
-    if (!ok) toast('Kopieren hat nicht geklappt. Markiere den Text und kopiere ihn von Hand.', 'error');
+    if (!ok) toast(tr('Kopieren hat nicht geklappt. Markiere den Text und kopiere ihn von Hand.'), 'error');
   }
   function copyBtn(getText, what) {
-    const b = h('button', { type: 'button', class: 'btn btn-quiet btn-copy', 'aria-label': what + ' kopieren' },
-      icon('copy'), h('span', { class: 'btn-text', text: 'Kopieren' }));
+    const b = h('button', { type: 'button', class: 'btn btn-quiet btn-copy', 'aria-label': tr('{what} kopieren', { what }) },
+      icon('copy'), h('span', { class: 'btn-text', text: tr('Kopieren') }));
     b.addEventListener('click', () => copy(getText(), b));
     return b;
   }
@@ -433,11 +473,11 @@
      Website: Adresse mit #. In der Claude-App nur im Speicher. */
 
   const ROUTES = [
-    { id: 'arbeit', title: 'Meine Arbeit', icon: 'inbox' },
-    { id: 'projekte', title: 'Projekte', icon: 'projects' },
-    { id: 'team', title: 'Team', icon: 'team' },
-    { id: 'aktivitaet', title: 'Aktivität', icon: 'activity' },
-    { id: 'verwaltung', title: 'Verwaltung', icon: 'admin', admin: true },
+    { id: 'arbeit', title: tr('Meine Arbeit'), icon: 'inbox' },
+    { id: 'projekte', title: tr('Projekte'), icon: 'projects' },
+    { id: 'team', title: tr('Team'), icon: 'team' },
+    { id: 'aktivitaet', title: tr('Aktivität'), icon: 'activity' },
+    { id: 'verwaltung', title: tr('Verwaltung'), icon: 'admin', admin: true },
   ];
   const OLD = { 'fuer-mich': 'arbeit', haengt: 'arbeit', zeitstrahl: 'aktivitaet' };
 
@@ -517,7 +557,7 @@
     const web = webUrl();
     if (web) {
       app.append(h('a', { class: 'web-cta', href: web + '/', target: '_blank', rel: 'noopener' },
-        h('span', { class: 'web-cta-text' }, h('span', { class: 'web-cta-title', text: 'Zur Website' }), h('span', { class: 'web-cta-host', text: web.replace(/^https:\/\//, '') })),
+        h('span', { class: 'web-cta-text' }, h('span', { class: 'web-cta-title', text: tr('Zur Website') }), h('span', { class: 'web-cta-host', text: web.replace(/^https:\/\//, '') })),
         h('span', { class: 'web-cta-arrow', 'aria-hidden': 'true', text: '↗' })));
     }
     S.statusEl = h('div', { class: 'status', id: 'status' });
@@ -541,8 +581,8 @@
     for (const r of ROUTES) {
       if (r.admin && !isAdmin()) continue;
       let badge = null;
-      if (r.id === 'arbeit' && props) badge = h('span', { class: 'nav-n', 'data-tone': 'warn', 'aria-label': props + ' ' + plural(props, 'Vorschlag wartet', 'Vorschläge warten') }, String(props));
-      else if (r.id === 'arbeit' && tasks) badge = h('span', { class: 'nav-n', 'aria-label': tasks + ' offene ' + plural(tasks, 'Aufgabe', 'Aufgaben') }, String(tasks));
+      if (r.id === 'arbeit' && props) badge = h('span', { class: 'nav-n', 'data-tone': 'warn', 'aria-label': trn(props, '{n} Vorschlag wartet', '{n} Vorschläge warten') }, String(props));
+      else if (r.id === 'arbeit' && tasks) badge = h('span', { class: 'nav-n', 'aria-label': trn(tasks, '{n} offene Aufgabe', '{n} offene Aufgaben') }, String(tasks));
       list.append(h('li', null, routeLink({ name: r.id }, { class: 'nav-link', 'aria-current': cur === r.id ? 'page' : null },
         icon(r.icon, 'nav-ic'), h('span', { class: 'nav-text', text: r.title }), badge)));
     }
@@ -607,20 +647,19 @@
     const notes = h('div', { class: 'status-notes' });
     if (S.loadFailed) {
       notes.append(h('p', { class: 'note is-error', 'data-tone': 'danger' }, h('span', { class: 'dot dot-red', 'aria-hidden': 'true' }),
-        'Aktualisieren hat nicht geklappt. Du siehst den Stand von ' + (S.lastLoad ? hm(S.lastLoad.toISOString()) : 'vorhin') + ' Uhr.'));
+        tr('Aktualisieren hat nicht geklappt. Du siehst den Stand von {time} Uhr.', { time: S.lastLoad ? hm(S.lastLoad.toISOString()) : tr('vorhin') })));
     }
     if (st.stale) {
       notes.append(h('p', { class: 'note', 'data-tone': 'warn' }, h('span', { class: 'dot dot-yellow', 'aria-hidden': 'true' }),
-        'Die Projektliste ist nicht aktuell. Neue Einträge erscheinen etwas später.'));
+        tr('Die Projektliste ist nicht aktuell. Neue Einträge erscheinen etwas später.')));
     }
     if (st.pending > 0) {
       notes.append(h('p', { class: 'note', 'data-tone': 'warn' }, h('span', { class: 'dot dot-yellow', 'aria-hidden': 'true' }),
-        st.pending === 1 ? 'Ein Eintrag wartet noch darauf, in die Roadmap übernommen zu werden.'
-          : st.pending + ' Einträge warten noch darauf, in die Roadmap übernommen zu werden.'));
+        trn(st.pending, 'Ein Eintrag wartet noch darauf, in die Roadmap übernommen zu werden.', '{n} Einträge warten noch darauf, in die Roadmap übernommen zu werden.')));
     }
     const right = h('div', { class: 'status-right' },
-      h('span', { class: 'lbl', text: S.lastLoad ? 'Stand ' + hm(S.lastLoad.toISOString()) : '' }));
-    const rb = h('button', { type: 'button', class: 'btn btn-quiet btn-refresh', onclick: () => load(true, true) }, icon('refresh'), h('span', { class: 'btn-text', text: S.loading ? 'Lädt …' : 'Aktualisieren' }));
+      h('span', { class: 'lbl', text: S.lastLoad ? tr('Stand {time}', { time: hm(S.lastLoad.toISOString()) }) : '' }));
+    const rb = h('button', { type: 'button', class: 'btn btn-quiet btn-refresh', onclick: () => load(true, true) }, icon('refresh'), h('span', { class: 'btn-text', text: S.loading ? tr('Lädt …') : tr('Aktualisieren') }));
     if (S.loading) { rb.disabled = true; rb.classList.add('is-loading'); }
     right.append(rb);
     el.append(notes, right);
@@ -629,11 +668,11 @@
   /* ---------- Meine Arbeit ---------- */
 
   const DUE_GROUPS = [
-    ['late', 'Überfällig', 'danger'],
-    ['today', 'Heute', 'warn'],
-    ['week', 'Diese Woche', null],
-    ['later', 'Später', null],
-    ['none', 'Ohne Termin', null],
+    ['late', tr('Überfällig'), 'danger'],
+    ['today', tr('Heute'), 'warn'],
+    ['week', tr('Diese Woche'), null],
+    ['later', tr('Später'), null],
+    ['none', tr('Ohne Termin'), null],
   ];
   function dueGroup(due) {
     if (!due) return 'none';
@@ -649,42 +688,42 @@
   function draftCard(x) {
     const mine = x.owner === me();
     const card = h('article', { class: 'card draft-card', 'aria-labelledby': 'dr-' + x.id });
-    const go = (action, text) => act(card, () => api.draft ? api.draft(x.id, action, text) : Promise.reject(new Error('nicht verfügbar')));
+    const go = (action, text) => act(card, () => api.draft ? api.draft(x.id, action, text) : Promise.reject(new Error(tr('nicht verfügbar'))));
     const two = (label, action, cls) => {
       const b = btn(label, { class: 'btn btn-sm' + (cls ? ' ' + cls : '') });
-      b.onclick = () => { if (b.dataset.armed) { go(action); return; } b.dataset.armed = '1'; b.textContent = label + ': wirklich?'; };
+      b.onclick = () => { if (b.dataset.armed) { go(action); return; } b.dataset.armed = '1'; b.textContent = tr('{label}: wirklich?', { label }); };
       return b;
     };
     const ol = h('ol', { class: 'draft-phases' });
     for (const ph of x.phases || []) {
       const ul = h('ul', { class: 'draft-steps' });
       for (const stp of ph.steps || []) ul.append(h('li', null, stp.text,
-        stp.done_when ? h('span', { class: 'dim', text: ' · fertig, wenn: ' + stp.done_when }) : null,
+        stp.done_when ? h('span', { class: 'dim', text: ' · ' + tr('fertig, wenn: {text}', { text: stp.done_when }) }) : null,
         stp.who ? tag(firstName(stp.who), 'tag-dim') : null));
       ol.append(h('li', null, h('p', { class: 'draft-phase', text: ph.name }), ul));
     }
     const revs = h('ul', { class: 'draft-revs' });
     for (const r of x.reviews || []) revs.append(h('li', { class: r.current ? '' : 'dim' },
-      h('span', { class: 'kz', text: r.kz }), ' ', r.kind === 'ok' ? '✓ passt' : 'Kommentar: ' + r.text, r.current ? null : ' (frühere Version)'));
-    const note = !api.draft ? null : h('textarea', { class: 'input', rows: 2, placeholder: 'Was soll anders werden?', 'aria-label': 'Kommentar zum Konzept' });
+      h('span', { class: 'kz', text: r.kz }), ' ', r.kind === 'ok' ? tr('✓ passt') : tr('Kommentar: {text}', { text: r.text }), r.current ? null : ' ' + tr('(frühere Version)')));
+    const note = !api.draft ? null : h('textarea', { class: 'input', rows: 2, placeholder: tr('Was soll anders werden?'), 'aria-label': tr('Kommentar zum Konzept') });
     const okDone = (x.ok || []).includes(me());
     card.append(...[
-      h('div', { class: 'card-head' }, h('span', { class: 'lbl', text: 'Konzept D' + x.id + ' · Version ' + x.version }),
-        tag(mine ? 'du gibst frei' : 'gibt frei: ' + firstName(x.owner), mine ? 'tag-prio' : 'tag-dim')),
+      h('div', { class: 'card-head' }, h('span', { class: 'lbl', text: tr('Konzept D{id} · Version {version}', { id: x.id, version: x.version }) }),
+        tag(mine ? tr('du gibst frei') : tr('gibt frei: {name}', { name: firstName(x.owner) }), mine ? 'tag-prio' : 'tag-dim')),
       h('h3', { class: 'draft-title', id: 'dr-' + x.id, text: x.title }),
       h('p', { class: 'lbl mono', text: x.key }),
       h('dl', { class: 'proj-facts' },
-        h('div', { class: 'pf pf-wide' }, h('dt', { text: 'Ziel' }), h('dd', { text: x.goal })),
-        x.scope ? h('div', { class: 'pf pf-wide' }, h('dt', { text: 'Abgrenzung' }), h('dd', { text: x.scope })) : null),
+        h('div', { class: 'pf pf-wide' }, h('dt', { text: tr('Ziel') }), h('dd', { text: x.goal })),
+        x.scope ? h('div', { class: 'pf pf-wide' }, h('dt', { text: tr('Abgrenzung') }), h('dd', { text: x.scope })) : null),
       ol,
       revs.childNodes.length ? revs : null,
-      x.missing && x.missing.length ? h('p', { class: 'lbl', text: 'Noch keine Antwort von: ' + x.missing.map(firstName).join(', ') }) : null,
+      x.missing && x.missing.length ? h('p', { class: 'lbl', text: tr('Noch keine Antwort von: {names}', { names: x.missing.map(firstName).join(', ') }) }) : null,
       note,
-      !api.draft ? h('p', { class: 'lbl', text: 'Antworten geht auf der Website oder in Claude.' }) : h('div', { class: 'row-actions' },
-        okDone ? null : btn('✓ Passt', { class: 'btn btn-sm', onclick: () => go('ok') }),
-        btn('Kommentar senden', { class: 'btn btn-sm', onclick: () => { if (note.value.trim()) go('comment', note.value.trim()); else note.focus(); } }),
-        mine ? two('Freigeben', 'release', 'btn-done') : null,
-        (mine || x.author === me()) ? two('Verwerfen', 'discard') : null)].filter(Boolean));  // append schreibt null sonst als Text
+      !api.draft ? h('p', { class: 'lbl', text: tr('Antworten geht auf der Website oder in Claude.') }) : h('div', { class: 'row-actions' },
+        okDone ? null : btn(tr('✓ Passt'), { class: 'btn btn-sm', onclick: () => go('ok') }),
+        btn(tr('Kommentar senden'), { class: 'btn btn-sm', onclick: () => { if (note.value.trim()) go('comment', note.value.trim()); else note.focus(); } }),
+        mine ? two(tr('Freigeben'), 'release', 'btn-done') : null,
+        (mine || x.author === me()) ? two(tr('Verwerfen'), 'discard') : null)].filter(Boolean));  // append schreibt null sonst als Text
     return card;
   }
 
@@ -700,40 +739,40 @@
     S.sigs.view = sig;
 
     const parts = [];
-    if ((fm.drafts || []).length) parts.push((fm.drafts.length === 1 ? 'Ein Konzept wartet' : fm.drafts.length + ' Konzepte warten') + ' auf Durchsicht.');
-    if (props.length) parts.push(countWord(props.length) + ' ' + plural(props.length, 'Vorschlag wartet', 'Vorschläge warten') + ' auf deine Antwort.');
-    if (tasks.length) parts.push('Du hast ' + tasks.length + ' offene ' + plural(tasks.length, 'Aufgabe', 'Aufgaben') + '.');
-    const late = tasks.filter((t) => dueGroup(t.due) === 'late').length;
-    if (late) parts.push(late === 1 ? 'Eine ist überfällig.' : late + ' sind überfällig.');
+    if ((fm.drafts || []).length) parts.push(trn(fm.drafts.length, 'Ein Konzept wartet auf Durchsicht.', '{n} Konzepte warten auf Durchsicht.'));
+    if (props.length) parts.push(trn(props.length, 'Ein Vorschlag wartet auf deine Antwort.', '{n} Vorschläge warten auf deine Antwort.', { n: countWord(props.length) }));
+    if (tasks.length) parts.push(trn(tasks.length, 'Du hast eine offene Aufgabe.', 'Du hast {n} offene Aufgaben.'));
+    const late = tasks.filter((x) => dueGroup(x.due) === 'late').length;
+    if (late) parts.push(trn(late, 'Eine ist überfällig.', '{n} sind überfällig.'));
 
     const v = S.view;
     v.textContent = '';
-    v.append(viewHead('Meine Arbeit', parts.length ? parts.join(' ') : 'Nichts wartet auf dich.', { cls: 'head-work' }));
+    v.append(viewHead(tr('Meine Arbeit'), parts.length ? parts.join(' ') : tr('Nichts wartet auf dich.'), { cls: 'head-work' }));
 
     const main = h('div', { class: 'work-main' });
-    const side = h('aside', { class: 'work-side', 'aria-label': 'Hängt und gesendete Vorschläge' });
+    const side = h('aside', { class: 'work-side', 'aria-label': tr('Hängt und gesendete Vorschläge') });
 
     // Konzepte zur Durchsicht
     const drafts = fm.drafts || [];
     if (drafts.length) {
       const g = h('div', { class: 'drafts' });
       for (const x of drafts) g.append(draftCard(x));
-      main.append(block('Konzepte zur Durchsicht', [h('p', { class: 'block-hint', text: 'Neue Teamprojekte. Sie stehen erst nach der Freigabe in der Roadmap.' }), g], { id: 'b-drafts', count: drafts.length }));
+      main.append(block(tr('Konzepte zur Durchsicht'), [h('p', { class: 'block-hint', text: tr('Neue Teamprojekte. Sie stehen erst nach der Freigabe in der Roadmap.') }), g], { id: 'b-drafts', count: drafts.length }));
     }
 
     // Vorschläge an mich
     if (props.length) {
       const grid = h('div', { class: 'slips' });
       for (const p of props) grid.append(slip(p));
-      main.append(block('Vorschläge an dich', grid, { id: 'b-props', count: props.length }));
+      main.append(block(tr('Vorschläge an dich'), grid, { id: 'b-props', count: props.length }));
     }
 
     // Meine Aufgaben nach Termin
     const tb = h('div', { class: 'due-groups' });
-    if (!tasks.length) tb.append(h('p', { class: 'empty', text: 'Keine offenen Aufgaben. Neue Aufgaben legst du auf einer Projektseite an.' }));
+    if (!tasks.length) tb.append(h('p', { class: 'empty', text: tr('Keine offenen Aufgaben. Neue Aufgaben legst du auf einer Projektseite an.') }));
     // Prio: von einem Menschen per Hand vergeben. Steht immer ganz oben, vor allen Terminen.
-    for (const [gid, gname, gtone] of [['prio', 'Prio', null], ...DUE_GROUPS]) {
-      const items = tasks.filter((t) => gid === 'prio' ? isPrio(t) : !isPrio(t) && dueGroup(t.due) === gid)
+    for (const [gid, gname, gtone] of [['prio', tr('Prio'), null], ...DUE_GROUPS]) {
+      const items = tasks.filter((x) => gid === 'prio' ? isPrio(x) : !isPrio(x) && dueGroup(x.due) === gid)
         .sort((a, b) => (b.doing ? 1 : 0) - (a.doing ? 1 : 0) || String(a.due || '').localeCompare(String(b.due || '')) || (b.age || 0) - (a.age || 0));
       if (!items.length) continue;
       const ul = h('ul', { class: 'group' });
@@ -742,31 +781,31 @@
         h('h3', { class: 'group-title', id: 'g-' + gid, 'data-tone': gtone },
           h('span', { text: gname }), h('span', { class: 'lbl', text: String(items.length) })), ul));
     }
-    main.append(block('Meine Aufgaben', tb, { id: 'b-tasks', count: tasks.length || null }));
+    main.append(block(tr('Meine Aufgaben'), tb, { id: 'b-tasks', count: tasks.length || null }));
 
     // Hängt
     if (stuck.length) {
       const ul = h('ul', { class: 'group stuck' });
-      for (const t of stuck) {
-        const due = dueText(t.due);
-        ul.append(h('li', { class: 'row row-stuck', 'data-tone': t.age >= 30 ? 'danger' : 'warn' },
-          h('div', { class: 'age', 'aria-label': t.age + ' Tage offen' }, h('span', { class: 'age-n', text: t.age != null ? String(t.age) : '–' }), h('span', { class: 'lbl', text: 'Tage' })),
+      for (const x of stuck) {
+        const due = dueText(x.due);
+        ul.append(h('li', { class: 'row row-stuck', 'data-tone': x.age >= 30 ? 'danger' : 'warn' },
+          h('div', { class: 'age', 'aria-label': tr('{n} Tage offen', { n: x.age }) }, h('span', { class: 'age-n', text: x.age != null ? String(x.age) : '–' }), h('span', { class: 'lbl', text: tr('Tage') })),
           h('div', { class: 'row-main' },
-            h('p', { class: 'row-title', text: t.text }),
+            h('p', { class: 'row-title', text: x.text }),
             h('p', { class: 'row-meta' },
-              h('span', { class: 'meta-person', text: nameOf(t.assignee) || 'niemand zuständig' }),
-              originEl(t),
-              projectLink(t.project, t.title || projectTitle(t.project), 'plink meta-proj'),
+              h('span', { class: 'meta-person', text: nameOf(x.assignee) || tr('niemand zuständig') }),
+              originEl(x),
+              projectLink(x.project, x.title || projectTitle(x.project), 'plink meta-proj'),
               dueEl(due)))));
       }
-      side.append(block('Hängt', [h('p', { class: 'block-hint', text: stuck.length === 1 ? 'Eine Aufgabe ist seit mehr als 14 Tagen offen.' : stuck.length + ' Aufgaben sind seit mehr als 14 Tagen offen.' }), ul], { id: 'b-stuck', count: stuck.length }));
+      side.append(block(tr('Hängt'), [h('p', { class: 'block-hint', text: trn(stuck.length, 'Eine Aufgabe ist seit mehr als 14 Tagen offen.', '{n} Aufgaben sind seit mehr als 14 Tagen offen.') }), ul], { id: 'b-stuck', count: stuck.length }));
     } else {
-      side.append(block('Hängt', h('p', { class: 'empty', text: 'Nichts ist länger als 14 Tage offen.' }), { id: 'b-stuck' }));
+      side.append(block(tr('Hängt'), h('p', { class: 'empty', text: tr('Nichts ist länger als 14 Tage offen.') }), { id: 'b-stuck' }));
     }
 
     // Von mir gesendet
     const sb = [];
-    if (!sent.length) sb.push(h('p', { class: 'empty', text: 'Du hast noch nichts vorgeschlagen.' }));
+    if (!sent.length) sb.push(h('p', { class: 'empty', text: tr('Du hast noch nichts vorgeschlagen.') }));
     else {
       const ul = h('ul', { class: 'group' });
       const order = { open: 0, declined: 1, accepted: 2 };
@@ -774,23 +813,23 @@
       for (const s of sorted) ul.append(sentRow(s, true));
       sb.push(ul);
     }
-    side.append(block('Von mir gesendet', sb, { id: 'b-sent', count: sent.length || null }));
+    side.append(block(tr('Von mir gesendet'), sb, { id: 'b-sent', count: sent.length || null }));
 
     v.append(h('div', { class: 'work-grid' }, main, side));
   }
 
   function sentRow(s, withProject) {
     const tone = s.status === 'accepted' ? 'ok' : s.status === 'declined' ? 'danger' : null;
-    const st = s.status === 'accepted' ? tag('angenommen', 'tag-ok', tone) : s.status === 'declined' ? tag('abgelehnt', 'tag-no', tone) : tag('offen', 'tag-open');
+    const st = s.status === 'accepted' ? tag(tr('angenommen'), 'tag-ok', tone) : s.status === 'declined' ? tag(tr('abgelehnt'), 'tag-no', tone) : tag(tr('offen'), 'tag-open');
     return h('li', { class: 'row row-sent', 'data-tone': tone },
       h('div', { class: 'row-main' },
         h('p', { class: 'row-title', text: s.task }),
         h('p', { class: 'row-meta' },
-          h('span', { text: 'von ' + nameOf(s.from) + ' an ' + nameOf(s.to) }),
+          h('span', { text: tr('von {from} an {to}', { from: nameOf(s.from), to: nameOf(s.to) }) }),
           withProject && s.project ? projectLink(s.project, projectTitle(s.project), 'plink meta-proj') : null,
           s.created ? h('span', { text: when(s.created) }) : null,
           s.where ? h('span', { class: 'mono', text: s.where }) : null),
-        s.status === 'declined' && s.reason ? h('p', { class: 'reason' }, h('span', { class: 'sr-only', text: 'Grund: ' }), '„' + s.reason + '“') : null),
+        s.status === 'declined' && s.reason ? h('p', { class: 'reason' }, h('span', { class: 'sr-only', text: tr('Grund: ') }), tr('„{text}“', { text: s.reason })) : null),
       h('div', { class: 'row-aside' }, st));
   }
 
@@ -803,7 +842,7 @@
         h('p', { class: 'row-meta' },
           originEl(t),
           projectLink(t.project, t.title || projectTitle(t.project), 'plink meta-proj'),
-          t.doing ? tag('in Arbeit', 'tag-doing', 'info') : null,
+          t.doing ? tag(tr('in Arbeit'), 'tag-doing', 'info') : null,
           dueEl(due),
           daysSince(t.age) ? h('span', { text: daysSince(t.age) }) : null)));
     if (can('task')) {
@@ -822,8 +861,8 @@
         act(li, () => api.task(t.project, t.ref, action)).then((res) => { if (res.ok && res.data.prompt) showPrompt(res.data.prompt, t.text); });
       };
       actions.append(
-        btn([icon(t.doing ? 'pause' : 'play'), t.doing ? 'Pausieren' : 'Starten'], { class: 'btn btn-sm', 'aria-describedby': tid, onclick: () => run(t.doing ? 'stop' : 'start') }),
-        btn([icon('done'), 'Erledigt'], { class: 'btn btn-sm btn-done', 'aria-describedby': tid, onclick: () => run('done') }));
+        btn([icon(t.doing ? 'pause' : 'play'), t.doing ? tr('Pausieren') : tr('Starten')], { class: 'btn btn-sm', 'aria-describedby': tid, onclick: () => run(t.doing ? 'stop' : 'start') }),
+        btn([icon('done'), tr('Erledigt')], { class: 'btn btn-sm btn-done', 'aria-describedby': tid, onclick: () => run('done') }));
       li.append(actions);
     }
     return li;
@@ -834,14 +873,14 @@
     const declining = S.declineOpen.has(p.id);
     const facts = h('dl', { class: 'facts' });
     const fact = (k, v, extra) => { if (!v) return; facts.append(h('div', { class: 'fact' }, h('dt', { text: k }), h('dd', null, v, extra || null))); };
-    fact('Projekt', p.project ? projectLink(p.project, projectTitle(p.project)) : null, p.project ? h('span', { class: 'key', text: p.project }) : null);
-    fact('Fertig, wenn', p.done_when);
-    fact('Ort', p.where);
+    fact(tr('Projekt'), p.project ? projectLink(p.project, projectTitle(p.project)) : null, p.project ? h('span', { class: 'key', text: p.project }) : null);
+    fact(tr('Fertig, wenn'), p.done_when);
+    fact(tr('Ort'), p.where);
 
     const actions = h('div', { class: 'slip-actions' });
     const card = h('article', { class: 'slip card' + (busy ? ' is-busy' : ''), 'data-tone': 'warn', 'aria-labelledby': 'slip-' + p.id },
       h('div', { class: 'card-head' },
-        label('Vorschlag ' + p.id, 'lbl-frame'),
+        label(tr('Vorschlag {id}', { id: p.id }), 'lbl-frame'),
         label(p.created ? when(p.created) : '')),
       h('div', { class: 'slip-body' },
         h('p', { class: 'slip-from' }, originEl(p), ' ', h('span', { class: 'kz', text: p.from })),
@@ -850,19 +889,19 @@
       actions);
 
     if (!declining) {
-      const yes = btn(busy ? 'Wird gesendet …' : 'Annehmen', { class: 'btn btn-primary', disabled: busy, 'aria-describedby': 'slip-' + p.id, onclick: () => respond(p, true) });
-      const no = btn('Ablehnen', { class: 'btn', disabled: busy, 'aria-expanded': 'false', 'aria-describedby': 'slip-' + p.id, onclick: () => { S.declineOpen.add(p.id); renderView(true); focusLater('#reason-' + p.id); } });
+      const yes = btn(busy ? tr('Wird gesendet …') : tr('Annehmen'), { class: 'btn btn-primary', disabled: busy, 'aria-describedby': 'slip-' + p.id, onclick: () => respond(p, true) });
+      const no = btn(tr('Ablehnen'), { class: 'btn', disabled: busy, 'aria-expanded': 'false', 'aria-describedby': 'slip-' + p.id, onclick: () => { S.declineOpen.add(p.id); renderView(true); focusLater('#reason-' + p.id); } });
       actions.append(yes, no);
     } else {
-      const ta = h('textarea', { id: 'reason-' + p.id, class: 'input', rows: 2, maxlength: 500, placeholder: 'Zum Beispiel: Bin diese Woche nicht da' });
+      const ta = h('textarea', { id: 'reason-' + p.id, class: 'input', rows: 2, maxlength: 500, placeholder: tr('Zum Beispiel: Bin diese Woche nicht da') });
       ta.value = S.declineDraft.get(p.id) || '';
       ta.addEventListener('input', () => S.declineDraft.set(p.id, ta.value));
-      const form = h('form', { class: 'decline', 'aria-label': 'Vorschlag ablehnen' },
-        h('label', { class: 'field-label', for: 'reason-' + p.id }, 'Grund ', h('span', { class: 'opt', text: '(freiwillig)' })),
+      const form = h('form', { class: 'decline', 'aria-label': tr('Vorschlag ablehnen') },
+        h('label', { class: 'field-label', for: 'reason-' + p.id }, tr('Grund') + ' ', h('span', { class: 'opt', text: tr('(freiwillig)') })),
         ta,
         h('div', { class: 'slip-actions-row' },
-          btn(busy ? 'Wird gesendet …' : 'Ablehnen', { type: 'submit', class: 'btn btn-ink', disabled: busy }),
-          btn('Abbrechen', { class: 'btn btn-quiet', disabled: busy, onclick: () => { S.declineOpen.delete(p.id); renderView(true); focusLater('#slip-' + p.id); } })));
+          btn(busy ? tr('Wird gesendet …') : tr('Ablehnen'), { type: 'submit', class: 'btn btn-ink', disabled: busy }),
+          btn(tr('Abbrechen'), { class: 'btn btn-quiet', disabled: busy, onclick: () => { S.declineOpen.delete(p.id); renderView(true); focusLater('#slip-' + p.id); } })));
       form.addEventListener('submit', (e) => { e.preventDefault(); respond(p, false, ta.value.trim()); });
       actions.append(form);
     }
@@ -879,13 +918,13 @@
     if (res.ok) {
       S.declineOpen.delete(p.id);
       S.declineDraft.delete(p.id);
-      toast(res.data.message || (accept ? 'Vorschlag angenommen.' : 'Vorschlag abgelehnt.'));
+      toast(res.data.message || (accept ? tr('Vorschlag angenommen.') : tr('Vorschlag abgelehnt.')));
       await load(false, true);
       S.focusAfter = () => focusLater(document.querySelector('.slip .btn-primary') || '#view-t');
       renderView(true);
     } else {
       renderView(true);
-      toast(res.data.message || 'Die Antwort ist nicht angekommen. Versuch es noch einmal.', 'error');
+      toast(res.data.message || tr('Die Antwort ist nicht angekommen. Versuch es noch einmal.'), 'error');
     }
   }
 
@@ -903,9 +942,9 @@
     v.textContent = '';
     if (S.filter !== 'all' && !people().some((p) => p.kz === S.filter)) S.filter = 'all';
     const sub = h('p', { class: 'sec-sub' });
-    v.append(viewHead('Projekte', null, { after: sub }));
+    v.append(viewHead(tr('Projekte'), null, { after: sub }));
 
-    const seg = h('div', { class: 'seg', role: 'group', 'aria-label': 'Nach Person filtern' });
+    const seg = h('div', { class: 'seg', role: 'group', 'aria-label': tr('Nach Person filtern') });
     const mk = (val, main, extra) => {
       const b = h('button', { type: 'button', class: 'seg-btn', 'aria-pressed': String(S.filter === val), 'data-val': val },
         h('span', { class: 'seg-main', text: main }), extra ? h('span', { class: 'seg-extra', text: extra }) : null);
@@ -916,14 +955,14 @@
       });
       return b;
     };
-    seg.append(mk('all', 'Alle'));
+    seg.append(mk('all', tr('Alle')));
     for (const p of people()) seg.append(mk(p.kz, p.kz, p.name));
 
-    const input = h('input', { type: 'search', id: 'proj-search', class: 'input search-input', placeholder: 'Projekt, Ziel oder Aufgabe', autocomplete: 'off', spellcheck: 'false' });
+    const input = h('input', { type: 'search', id: 'proj-search', class: 'input search-input', placeholder: tr('Projekt, Ziel oder Aufgabe'), autocomplete: 'off', spellcheck: 'false' });
     input.value = S.query;
     input.addEventListener('input', () => { S.query = input.value; renderProjectList(true); });
     const search = h('div', { class: 'search' },
-      h('label', { class: 'sr-only', for: 'proj-search', text: 'Projekte durchsuchen' }), icon('search', 'search-ic'), input);
+      h('label', { class: 'sr-only', for: 'proj-search', text: tr('Projekte durchsuchen') }), icon('search', 'search-ic'), input);
 
     const count = h('p', { class: 'proj-count lbl', id: 'proj-count', 'aria-live': 'polite' });
     const list = h('div', { class: 'pgroups', id: 'plist' });
@@ -954,26 +993,26 @@
     const teamN = all.filter((p) => p.kind !== 'solo').length;
     const mineN = all.filter((p) => p.kind === 'solo' && p.owner === mine).length;
     const openN = all.filter((p) => p.kind === 'solo' && p.owner === mine && p.shared).length;
-    sub.textContent = teamN + ' ' + plural(teamN, 'Teamprojekt', 'Teamprojekte') + ', ' + mineN + ' '
-      + plural(mineN, 'eigenes Projekt', 'eigene Projekte') + ', davon ' + openN + ' für das Team freigegeben.';
-    count.textContent = shown.length === all.length ? 'Alle ' + all.length + ' Projekte' : shown.length + ' von ' + all.length + ' Projekten';
+    sub.textContent = tr('{team}, {mine}, davon {open} für das Team freigegeben.', {
+      team: trn(teamN, '{n} Teamprojekt', '{n} Teamprojekte'), mine: trn(mineN, '{n} eigenes Projekt', '{n} eigene Projekte'), open: openN });
+    count.textContent = shown.length === all.length ? tr('Alle {n} Projekte', { n: all.length }) : tr('{shown} von {total} Projekten', { shown: shown.length, total: all.length });
     list.textContent = '';
     if (!shown.length) {
-      list.append(h('p', { class: 'empty', text: S.query ? 'Kein Projekt passt zur Suche.' : 'Diese Person hat keine Projekte.' }));
+      list.append(h('p', { class: 'empty', text: S.query ? tr('Kein Projekt passt zur Suche.') : tr('Diese Person hat keine Projekte.') }));
       return;
     }
     if (can('share')) {
       list.append(h('div', { class: 'phelp', role: 'note' },
-        h('p', { class: 'phelp-title', text: 'So bearbeitest du die Liste' }),
+        h('p', { class: 'phelp-title', text: tr('So bearbeitest du die Liste') }),
         h('ul', { class: 'phelp-list' },
-          h('li', null, h('strong', { text: 'Klick auf ein Projekt' }), ' öffnet die Projektseite. Dort legst du Aufgaben an und änderst sie.'),
-          h('li', null, h('strong', { text: 'Teamprojekte' }), ' sieht das ganze Team. Mit „Ausblenden“ verschwindet eins nur bei dir.'),
-          h('li', null, h('strong', { text: 'Meine eigenen' }), ' sieht nur du. Der Knopf „Nur für mich“ gibt eins für das Team frei, „Team sieht es“ nimmt es zurück.'))));
+          h('li', null, h('strong', { text: tr('Klick auf ein Projekt') }), ' ' + tr('öffnet die Projektseite. Dort legst du Aufgaben an und änderst sie.')),
+          h('li', null, h('strong', { text: tr('Teamprojekte') }), ' ' + tr('sieht das ganze Team. Mit „Ausblenden“ verschwindet eins nur bei dir.')),
+          h('li', null, h('strong', { text: tr('Meine eigenen') }), ' ' + tr('sieht nur du. Der Knopf „Nur für mich“ gibt eins für das Team frei, „Team sieht es“ nimmt es zurück.')))));
     }
     const groups = [
-      ['team', 'Teamprojekte', 'Zwei oder mehr Beteiligte. Das ganze Team sieht sie.', shown.filter((p) => !p.hidden && p.kind !== 'solo')],
-      ['mine', 'Meine eigenen', 'Nur du bist beteiligt. Der Schalter entscheidet, ob das Team sie sieht.', shown.filter((p) => !p.hidden && p.kind === 'solo' && p.owner === mine)],
-      ['shared', 'Von Kollegen freigegeben', 'Eigene Projekte anderer, die sie für das Team freigegeben haben.', shown.filter((p) => !p.hidden && p.kind === 'solo' && p.owner !== mine)],
+      ['team', tr('Teamprojekte'), tr('Zwei oder mehr Beteiligte. Das ganze Team sieht sie.'), shown.filter((p) => !p.hidden && p.kind !== 'solo')],
+      ['mine', tr('Meine eigenen'), tr('Nur du bist beteiligt. Der Schalter entscheidet, ob das Team sie sieht.'), shown.filter((p) => !p.hidden && p.kind === 'solo' && p.owner === mine)],
+      ['shared', tr('Von Kollegen freigegeben'), tr('Eigene Projekte anderer, die sie für das Team freigegeben haben.'), shown.filter((p) => !p.hidden && p.kind === 'solo' && p.owner !== mine)],
     ];
     for (const [id, title, hint, items] of groups) {
       if (!items.length) continue;
@@ -988,8 +1027,8 @@
       const ul = h('ul', { class: 'plist' });
       for (const p of gone) ul.append(projectRow(p));
       const d = h('details', { class: 'pgroup pgroup-hidden' },
-        h('summary', { class: 'block-title is-small' }, h('span', { text: 'Ausgeblendet' }), h('span', { class: 'lbl', text: String(gone.length) })),
-        h('p', { class: 'pgroup-hint', text: 'Nur du siehst diese Projekte nicht mehr. Für alle anderen ändert sich nichts.' }), ul);
+        h('summary', { class: 'block-title is-small' }, h('span', { text: tr('Ausgeblendet') }), h('span', { class: 'lbl', text: String(gone.length) })),
+        h('p', { class: 'pgroup-hint', text: tr('Nur du siehst diese Projekte nicht mehr. Für alle anderen ändert sich nichts.') }), ul);
       if (S.openHidden) d.open = true;
       d.addEventListener('toggle', () => { S.openHidden = d.open; });
       list.append(d);
@@ -1000,7 +1039,7 @@
     const pct = total ? Math.round((done / total) * 100) : 0;
     return h('span', { class: 'prog' + (cls ? ' ' + cls : '') },
       h('progress', { class: 'prog-bar', max: String(total || 1), value: String(done), 'aria-hidden': 'true' }),
-      h('span', { class: 'prog-text lbl' }, done + ' / ' + total, h('span', { class: 'sr-only', text: ' erledigt, ' + pct + ' Prozent' })));
+      h('span', { class: 'prog-text lbl' }, done + ' / ' + total, h('span', { class: 'sr-only', text: ' ' + tr('erledigt, {pct} Prozent', { pct }) })));
   }
 
   async function setFlag(kind, p, on, scope) {
@@ -1020,13 +1059,13 @@
     const out = [];
     if (can('share') && p.kind === 'solo' && p.owner === me() && !p.hidden) {
       out.push(h('button', { type: 'button', class: 'btn proj-switch', 'aria-pressed': String(!!p.shared),
-        title: p.shared ? 'Das Team sieht dieses Projekt. Klick: nur für mich.' : 'Nur du siehst dieses Projekt. Klick: für das Team freigeben.',
+        title: p.shared ? tr('Das Team sieht dieses Projekt. Klick: nur für mich.') : tr('Nur du siehst dieses Projekt. Klick: für das Team freigeben.'),
         onclick: (e) => setFlag('share', p, !p.shared, scope || e.currentTarget.parentNode) },
-      h('span', { class: 'proj-switch-dot', 'aria-hidden': 'true' }), p.shared ? 'Team sieht es' : 'Nur für mich'));
+      h('span', { class: 'proj-switch-dot', 'aria-hidden': 'true' }), p.shared ? tr('Team sieht es') : tr('Nur für mich')));
     }
     if (can('hide') && (p.hidden || p.kind !== 'solo' || p.owner !== me())) {
-      out.push(btn(p.hidden ? 'Einblenden' : 'Ausblenden', { class: 'btn btn-quiet',
-        title: p.hidden ? 'Wieder in deiner Liste zeigen' : 'Nur für dich ausblenden', onclick: (e) => setFlag('hide', p, !p.hidden, scope || e.currentTarget.parentNode) }));
+      out.push(btn(p.hidden ? tr('Einblenden') : tr('Ausblenden'), { class: 'btn btn-quiet',
+        title: p.hidden ? tr('Wieder in deiner Liste zeigen') : tr('Nur für dich ausblenden'), onclick: (e) => setFlag('hide', p, !p.hidden, scope || e.currentTarget.parentNode) }));
     }
     return out;
   }
@@ -1038,9 +1077,9 @@
     const head = routeLink({ name: 'projekt', key: p.key }, { class: 'proj-head', id: 'pr-' + safeId(p.key) },
       h('span', { class: 'proj-name' }, h('span', { class: 'proj-title', text: p.title || p.key }), h('span', { class: 'key', text: p.key })),
       h('span', { class: 'proj-meta' },
-        p.status ? tag(p.status, statusCls, tone) : null,
+        p.status ? tag(tr(p.status), statusCls, tone) : null,
         progress(p.done_n || 0, total),
-        h('span', { class: 'proj-when lbl', text: p.changed ? when(p.changed) : 'nie geändert' })),
+        h('span', { class: 'proj-when lbl', text: p.changed ? when(p.changed) : tr('nie geändert') })),
       icon('chevron', 'chev'));
     const li = h('li', { class: 'proj', 'data-tone': tone }, head);
     const act2 = h('div', { class: 'proj-act' });
@@ -1063,7 +1102,7 @@
     } catch (e) {
       if (e && e.status === 401) { showGate(); return; }
       if (!S.project || S.project.key !== key) return;
-      S.project.error = { status: e && e.status, message: (e && e.message) || 'Das Projekt konnte nicht geladen werden.' };
+      S.project.error = { status: e && e.status, message: (e && e.message) || tr('Das Projekt konnte nicht geladen werden.') };
     }
     if (S.route.name === 'projekt' && S.route.key === key) renderView(true);
   }
@@ -1089,8 +1128,8 @@
   function phaseText(phases) {
     if (!phases || !phases.length) return null;
     const i = phases.findIndex((ph) => ph.open > 0);
-    if (i < 0) return h('span', { class: 'lbl', text: 'alle ' + phases.length + ' Phasen erledigt' });
-    return h('span', { class: 'lbl phase', text: 'Phase ' + (i + 1) + ' von ' + phases.length + ' · ' + phases[i].name });
+    if (i < 0) return h('span', { class: 'lbl', text: tr('alle {n} Phasen erledigt', { n: phases.length }) });
+    return h('span', { class: 'lbl phase', text: tr('Phase {i} von {n} · {name}', { i: i + 1, n: phases.length, name: phases[i].name }) });
   }
 
   // Projektkopf: Lage auf einen Blick. Die Werte rechnet der Server (head in project_detail).
@@ -1098,48 +1137,48 @@
     const H = d.head;
     if (!H) return null;
     const takeBtn = (t) => (d.can_edit && can('task') && !t.assignee)
-      ? btn([icon('play'), 'Übernehmen'], { class: 'btn btn-sm', onclick: (e) => act(e.currentTarget.closest('li, dd'), () => api.task(d.key, t.ref, 'start'))
+      ? btn([icon('play'), tr('Übernehmen')], { class: 'btn btn-sm', onclick: (e) => act(e.currentTarget.closest('li, dd'), () => api.task(d.key, t.ref, 'start'))
         .then((res) => { if (res.ok && res.data.prompt) showPrompt(res.data.prompt, t.text); }) })
       : null;
-    const who = (t) => t.assignee ? tag((t.doing ? 'läuft bei ' : 'bei ') + firstName(t.assignee), t.doing ? 'tag-doing' : 'tag-dim', t.doing ? 'info' : null) : tag('frei', 'tag-dim');
+    const who = (t) => t.assignee ? tag(t.doing ? tr('läuft bei {name}', { name: firstName(t.assignee) }) : tr('bei {name}', { name: firstName(t.assignee) }), t.doing ? 'tag-doing' : 'tag-dim', t.doing ? 'info' : null) : tag(tr('frei'), 'tag-dim');
     const dl = h('dl', { class: 'proj-facts head-facts' });
     const f = (k, val, wide) => dl.append(h('div', { class: 'pf' + (wide ? ' pf-wide' : '') }, h('dt', { text: k }), h('dd', null, val)));
-    f('Ziel', H.goal ? H.goal : h('span', { class: 'dim', text: 'Noch kein Ziel eingetragen.' }), true);
-    f('Zustand', tag(H.state.word, 'tag-state', H.state.tone));
-    f('Phase', H.phase ? 'Phase ' + H.phase.index + ' von ' + H.phase.count + ' · ' + H.phase.name : h('span', { class: 'dim', text: 'keine Phasen' }));
-    f('Nächster Schritt', H.next ? h('span', { class: 'head-row' }, h('span', { text: H.next.text }), who(H.next), takeBtn(H.next))
-      : h('span', { class: 'dim', text: 'Nichts offen.' }), true);
+    f(tr('Ziel'), H.goal ? H.goal : h('span', { class: 'dim', text: tr('Noch kein Ziel eingetragen.') }), true);
+    f(tr('Zustand'), tag(stateWord(H.state.word), 'tag-state', H.state.tone));
+    f(tr('Phase'), H.phase ? tr('Phase {i} von {n} · {name}', { i: H.phase.index, n: H.phase.count, name: H.phase.name }) : h('span', { class: 'dim', text: tr('keine Phasen') }));
+    f(tr('Nächster Schritt'), H.next ? h('span', { class: 'head-row' }, h('span', { text: H.next.text }), who(H.next), takeBtn(H.next))
+      : h('span', { class: 'dim', text: tr('Nichts offen.') }), true);
     if (H.running.length) {
       const ul = h('ul', { class: 'head-list' });
       for (const t of H.running) ul.append(h('li', null, h('span', { class: 'kz', title: nameOf(t.assignee), text: t.assignee || '?' }), ' ', t.text));
-      f('Läuft gerade bei', ul, true);
+      f(tr('Läuft gerade bei'), ul, true);
     }
     const ul = h('ul', { class: 'head-list' });
     for (const t of H.free) ul.append(h('li', { class: 'head-row' }, h('span', { text: t.text }), takeBtn(t)));
-    f('Frei zum Übernehmen', H.free.length ? [ul, H.free_n > H.free.length ? h('p', { class: 'lbl', text: '+ ' + (H.free_n - H.free.length) + ' weitere in der Aufgabenliste' }) : null]
-      : h('span', { class: 'dim', text: 'Alles in dieser Phase hat eine zuständige Person.' }), true);
-    return block('Lage', dl, { id: 'b-head' });
+    f(tr('Frei zum Übernehmen'), H.free.length ? [ul, H.free_n > H.free.length ? h('p', { class: 'lbl', text: tr('+ {n} weitere in der Aufgabenliste', { n: H.free_n - H.free.length }) }) : null]
+      : h('span', { class: 'dim', text: tr('Alles in dieser Phase hat eine zuständige Person.') }), true);
+    return block(tr('Lage'), dl, { id: 'b-head' });
   }
 
   function renderProjekt(force) {
     const key = S.route.key;
     const P = S.project || { key, data: null, error: null };
     const d = can('project') ? P.data : projectFromState(key);
-    const err = can('project') ? P.error : (d ? null : { message: 'Dieses Projekt gibt es nicht oder es ist nicht für dich freigegeben.' });
+    const err = can('project') ? P.error : (d ? null : { message: tr('Dieses Projekt gibt es nicht oder es ist nicht für dich freigegeben.') });
     const sig = JSON.stringify(['projekt', key, d, err, S.boardMode, S.showAll, todayKey(), people().map((x) => x.kz)]);
     if (!force && S.sigs.view === sig) return;
     S.sigs.view = sig;
     const v = S.view;
     v.textContent = '';
-    const back = routeLink({ name: 'projekte' }, { class: 'back' }, icon('back'), 'Alle Projekte');
+    const back = routeLink({ name: 'projekte' }, { class: 'back' }, icon('back'), tr('Alle Projekte'));
 
     if (err) {
-      v.append(viewHead('Projekt nicht gefunden', err.message, { before: back }),
+      v.append(viewHead(tr('Projekt nicht gefunden'), err.message, { before: back }),
         h('p', { class: 'mono key-line', text: key }));
       return;
     }
     if (!d) {
-      v.append(viewHead(projectTitle(key, key), 'Wird geladen …', { before: back }),
+      v.append(viewHead(projectTitle(key, key), tr('Wird geladen …'), { before: back }),
         h('div', { class: 'skeleton', 'aria-hidden': 'true' }, h('div', { class: 'sk sk-row' }), h('div', { class: 'sk sk-row' }), h('div', { class: 'sk sk-row' })));
       return;
     }
@@ -1151,7 +1190,7 @@
     const tone = d.status === 'aktiv' ? 'ok' : d.status === 'wartet' ? 'warn' : null;
     const flags = h('div', { class: 'phead-act' });
     for (const b of flagButtons(d, flags)) flags.append(b);
-    const chips = h('ul', { class: 'chips', 'aria-label': 'Beteiligte' });
+    const chips = h('ul', { class: 'chips', 'aria-label': tr('Beteiligte') });
     for (const m of d.members || []) {
       const known = people().some((x) => x.kz === m);
       chips.append(h('li', null, h('span', { class: 'kz' + (known ? '' : ' kz-wide'), title: nameOf(m), text: m }),
@@ -1159,19 +1198,19 @@
     }
     const meta = h('div', { class: 'phead-meta' },
       h('span', { class: 'key', text: d.key }),
-      d.status ? tag(d.status, statusCls, tone) : null,
-      d.kind === 'solo' ? tag(d.shared ? 'eigenes, freigegeben' : 'eigenes Projekt', 'tag-dim') : null,
+      d.status ? tag(tr(d.status), statusCls, tone) : null,
+      d.kind === 'solo' ? tag(d.shared ? tr('eigenes, freigegeben') : tr('eigenes Projekt'), 'tag-dim') : null,
       chips.childNodes.length ? chips : null,
       progress(doneN, totalN, 'prog-wide'),
       phaseText(d.phases),
-      d.changed ? h('span', { class: 'lbl', text: 'geändert ' + when(d.changed) }) : null);
+      d.changed ? h('span', { class: 'lbl', text: tr('geändert {when}', { when: when(d.changed) }) }) : null);
     v.append(viewHead(d.title || d.key, null, { before: back, after: [meta, flags.childNodes.length ? flags : null], cls: 'phead' }));
 
     if (d.partial) {
       const web = webUrl();
       v.append(h('p', { class: 'note-box', role: 'note' },
-        'Hier siehst du eine Kurzfassung mit bis zu 8 offenen Aufgaben. Alle Aufgaben und das Eingabefeld gibt es auf der Website.',
-        web ? [' ', h('a', { href: web + '/#p/' + encodeURI(d.key), target: '_blank', rel: 'noopener', text: 'Projekt auf der Website öffnen' })] : null));
+        tr('Hier siehst du eine Kurzfassung mit bis zu 8 offenen Aufgaben. Alle Aufgaben und das Eingabefeld gibt es auf der Website.'),
+        web ? [' ', h('a', { href: web + '/#p/' + encodeURI(d.key), target: '_blank', rel: 'noopener', text: tr('Projekt auf der Website öffnen') })] : null));
     }
 
     // Lage, dann Eingabefeld
@@ -1190,15 +1229,15 @@
       const kids = [];
       if (mine.length) { const g = h('div', { class: 'slips' }); for (const x of mine) g.append(slip(x)); kids.push(g); }
       if (other.length) { const ul = h('ul', { class: 'group' }); for (const x of other) ul.append(sentRow(x, false)); kids.push(ul); }
-      v.append(block('Offene Vorschläge', kids, { id: 'b-pprops', count: props.length }));
+      v.append(block(tr('Offene Vorschläge'), kids, { id: 'b-pprops', count: props.length }));
     }
 
     // Ziel und Stand
     const dl = h('dl', { class: 'proj-facts' });
     const f = (k, val) => dl.append(h('div', { class: 'pf pf-wide' }, h('dt', { text: k }), h('dd', null, val)));
-    if (!d.head) f('Ziel', d.goal ? d.goal : h('span', { class: 'dim', text: 'Noch kein Ziel eingetragen.' }));  // sonst steht es in „Lage“
-    f('Stand', d.stand ? d.stand : h('span', { class: 'dim', text: 'Noch kein Stand eingetragen. Trag oben einen ein.' }));
-    v.append(block(d.head ? 'Stand' : 'Ziel und Stand', dl, { id: 'b-goal' }));
+    if (!d.head) f(tr('Ziel'), d.goal ? d.goal : h('span', { class: 'dim', text: tr('Noch kein Ziel eingetragen.') }));  // sonst steht es in „Lage“
+    f(tr('Stand'), d.stand ? d.stand : h('span', { class: 'dim', text: tr('Noch kein Stand eingetragen. Trag oben einen ein.') }));
+    v.append(block(d.head ? tr('Stand') : tr('Ziel und Stand'), dl, { id: 'b-goal' }));
 
     // Entscheidungen
     const decs = d.decisions || [];
@@ -1207,9 +1246,9 @@
       for (const x of decs) ol.append(h('li', { class: 'decision', 'data-tone': 'info' },
         h('time', { class: 'lbl dec-date', datetime: x.date, text: x.date ? dateShort.format(new Date(x.date + 'T12:00:00Z')) : '' }),
         h('p', { class: 'dec-text', text: x.text })));
-      v.append(block('Entscheidungen', ol, { id: 'b-dec', count: decs.length }));
+      v.append(block(tr('Entscheidungen'), ol, { id: 'b-dec', count: decs.length }));
     } else {
-      v.append(block('Entscheidungen', h('p', { class: 'empty', text: 'Noch keine Entscheidung eingetragen.' }), { id: 'b-dec' }));
+      v.append(block(tr('Entscheidungen'), h('p', { class: 'empty', text: tr('Noch keine Entscheidung eingetragen.') }), { id: 'b-dec' }));
     }
 
     // Verlauf
@@ -1217,7 +1256,7 @@
     if (actv.length) {
       const ol = h('ol', { class: 'events events-flat' });
       for (const it of actv.slice(0, 60)) ol.append(eventItem(it, true));
-      v.append(block('Verlauf', ol, { id: 'b-act', count: actv.length }));
+      v.append(block(tr('Verlauf'), ol, { id: 'b-act', count: actv.length }));
     }
   }
 
@@ -1238,8 +1277,8 @@
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); form.requestSubmit ? form.requestSubmit() : submit(); }
     });
 
-    const kinds = h('div', { class: 'seg seg-kind', role: 'radiogroup', 'aria-label': 'Art des Eintrags' });
-    const KINDS_C = [['task', 'Aufgabe'], ['decision', 'Entscheidung'], ['stand', 'Stand']];
+    const kinds = h('div', { class: 'seg seg-kind', role: 'radiogroup', 'aria-label': tr('Art des Eintrags') });
+    const KINDS_C = [['task', tr('Aufgabe')], ['decision', tr('Entscheidung')], ['stand', tr('Stand')]];
     for (const [val, word] of KINDS_C) {
       const id = 'ck-' + val;
       const r = h('input', { type: 'radio', name: 'compose-kind', id, value: val, class: 'seg-radio' });
@@ -1250,8 +1289,8 @@
 
     const to = h('select', { id: 'compose-to', class: 'input' });
     if (canEdit) {
-      to.append(h('option', { value: '', text: 'Niemand' }));
-      to.append(h('option', { value: me(), text: 'Ich (' + nameOf(me()) + ')' }));
+      to.append(h('option', { value: '', text: tr('Niemand') }));
+      to.append(h('option', { value: me(), text: tr('Ich ({name})', { name: nameOf(me()) }) }));
     }
     for (const p of people()) if (p.kz !== me()) to.append(h('option', { value: p.kz, text: p.name + ' (' + p.kz + ')' }));
     to.value = C.to;
@@ -1260,28 +1299,28 @@
     const due = h('input', { type: 'date', id: 'compose-due', class: 'input' });
     due.value = C.due;
     due.addEventListener('input', () => { C.due = due.value; });
-    const where = h('input', { type: 'text', id: 'compose-where', class: 'input', maxlength: 300, autocomplete: 'off', spellcheck: 'false', placeholder: 'Zum Beispiel: Nextcloud/DISPATCHD/Projekte/…' });
+    const where = h('input', { type: 'text', id: 'compose-where', class: 'input', maxlength: 300, autocomplete: 'off', spellcheck: 'false', placeholder: tr('Zum Beispiel: Nextcloud/DISPATCHD/Projekte/…') });
     where.value = C.where;
     where.addEventListener('input', () => { C.where = where.value; });
 
-    const fTo = h('div', { class: 'field field-to' }, h('label', { class: 'field-label', for: 'compose-to', text: 'Für' }), to);
-    const fDue = h('div', { class: 'field field-due' }, h('label', { class: 'field-label', for: 'compose-due' }, 'Termin ', h('span', { class: 'opt', text: '(freiwillig)' })), due);
-    const fWhere = h('div', { class: 'field field-grow field-where' }, h('label', { class: 'field-label', for: 'compose-where' }, 'Ablageort ', h('span', { class: 'opt', text: '(Ordnerpfad, falls es um Dateien geht)' })), where);
+    const fTo = h('div', { class: 'field field-to' }, h('label', { class: 'field-label', for: 'compose-to', text: tr('Für') }), to);
+    const fDue = h('div', { class: 'field field-due' }, h('label', { class: 'field-label', for: 'compose-due' }, tr('Termin') + ' ', h('span', { class: 'opt', text: tr('(freiwillig)') })), due);
+    const fWhere = h('div', { class: 'field field-grow field-where' }, h('label', { class: 'field-label', for: 'compose-where' }, tr('Ablageort') + ' ', h('span', { class: 'opt', text: tr('(Ordnerpfad, falls es um Dateien geht)') })), where);
     const taskFields = h('div', { class: 'compose-fields' }, fTo, fDue, fWhere);
 
     const hint = h('p', { class: 'compose-hint', id: 'compose-hint' });
     const send = h('button', { type: 'submit', class: 'btn btn-ink compose-send' }, icon('send'), h('span', { class: 'btn-text' }));
     const form = h('form', { class: 'compose', 'aria-labelledby': 'compose-t', novalidate: true },
       h('div', { class: 'compose-top' },
-        h('label', { class: 'compose-label', id: 'compose-t', for: 'compose-text', text: 'Neuer Eintrag' }),
-        canEdit ? kinds : h('span', { class: 'lbl', text: 'Vorschlag' })),
+        h('label', { class: 'compose-label', id: 'compose-t', for: 'compose-text', text: tr('Neuer Eintrag') }),
+        canEdit ? kinds : h('span', { class: 'lbl', text: tr('Vorschlag') })),
       text, taskFields,
       h('div', { class: 'compose-foot' }, hint, send));
 
     async function submit() {
       C.to = to.value; C.due = due.value; C.where = where.value;
       const value = text.value.replace(/\s*\n\s*/g, ' ').trim();
-      if (!value) { toast('Schreib zuerst etwas in das Feld.', 'error'); focusLater(text); return; }
+      if (!value) { toast(tr('Schreib zuerst etwas in das Feld.'), 'error'); focusLater(text); return; }
       const body = { key: d.key, kind: C.kind, text: value };
       const other = C.kind === 'task' && C.to && C.to !== me();
       if (C.kind === 'task') {
@@ -1314,39 +1353,39 @@
     P.taskFields.hidden = !task;
     P.fDue.hidden = !!other;
     P.fWhere.hidden = !other;
-    P.text.placeholder = task ? (other ? 'Was soll ' + nameOf(C.to).split(' ')[0] + ' tun?' : 'Was ist zu tun?')
-      : C.kind === 'decision' ? 'Was habt ihr entschieden?' : 'Wie ist der Stand?';
-    P.send.querySelector('.btn-text').textContent = task ? (other ? 'Vorschlag senden' : 'Aufgabe anlegen')
-      : C.kind === 'decision' ? 'Entscheidung eintragen' : 'Stand eintragen';
+    P.text.placeholder = task ? (other ? tr('Was soll {name} tun?', { name: nameOf(C.to).split(' ')[0] }) : tr('Was ist zu tun?'))
+      : C.kind === 'decision' ? tr('Was habt ihr entschieden?') : tr('Wie ist der Stand?');
+    P.send.querySelector('.btn-text').textContent = task ? (other ? tr('Vorschlag senden') : tr('Aufgabe anlegen'))
+      : C.kind === 'decision' ? tr('Entscheidung eintragen') : tr('Stand eintragen');
     let msg;
-    if (!P.canEdit) msg = 'Du bist an diesem Projekt nicht beteiligt. Du kannst einer Person eine Aufgabe vorschlagen. Sie nimmt den Vorschlag an oder lehnt ihn ab.';
-    else if (other) msg = 'Eine Aufgabe für eine andere Person wird ein Vorschlag. ' + nameOf(C.to) + ' nimmt ihn an oder lehnt ihn ab.';
-    else if (task) msg = C.to ? 'Die Aufgabe ist danach deine.' : 'Die Aufgabe steht danach ohne Zuständige im Projekt.';
-    else if (C.kind === 'decision') msg = 'Die Entscheidung steht danach mit dem heutigen Datum im Projekt.';
-    else msg = 'Der neue Stand steht danach mit dem heutigen Datum oben im Projekt.';
-    P.hint.textContent = msg + ' Enter sendet.';
+    if (!P.canEdit) msg = tr('Du bist an diesem Projekt nicht beteiligt. Du kannst einer Person eine Aufgabe vorschlagen. Sie nimmt den Vorschlag an oder lehnt ihn ab.');
+    else if (other) msg = tr('Eine Aufgabe für eine andere Person wird ein Vorschlag. {name} nimmt ihn an oder lehnt ihn ab.', { name: nameOf(C.to) });
+    else if (task) msg = C.to ? tr('Die Aufgabe ist danach deine.') : tr('Die Aufgabe steht danach ohne Zuständige im Projekt.');
+    else if (C.kind === 'decision') msg = tr('Die Entscheidung steht danach mit dem heutigen Datum im Projekt.');
+    else msg = tr('Der neue Stand steht danach mit dem heutigen Datum oben im Projekt.');
+    P.hint.textContent = msg + ' ' + tr('Enter sendet.');
   }
 
   function taskSection(d) {
     const tasks = d.tasks || [];
     const editable = !!d.can_edit && can('task') && !d.partial;
     const cols = [
-      ['open', 'Offen', tasks.filter((t) => !t.done && !t.doing)],
-      ['doing', 'In Arbeit', tasks.filter((t) => !t.done && t.doing)],
-      ['done', 'Erledigt', tasks.filter((t) => t.done).reverse()],
+      ['open', tr('Offen'), tasks.filter((t) => !t.done && !t.doing)],
+      ['doing', tr('In Arbeit'), tasks.filter((t) => !t.done && t.doing)],
+      ['done', tr('Erledigt'), tasks.filter((t) => t.done).reverse()],
     ];
-    const toggle = h('div', { class: 'seg seg-mini seg-view', role: 'group', 'aria-label': 'Darstellung der Aufgaben' });
-    for (const [val, word, ic] of [['board', 'Board', 'board'], ['list', 'Liste', 'list']]) {
+    const toggle = h('div', { class: 'seg seg-mini seg-view', role: 'group', 'aria-label': tr('Darstellung der Aufgaben') });
+    for (const [val, word, ic] of [['board', tr('Board'), 'board'], ['list', tr('Liste'), 'list']]) {
       toggle.append(h('button', { type: 'button', class: 'seg-btn', 'aria-pressed': String(S.boardMode === val),
         onclick: () => { S.boardMode = val; store('dispatchd.board', val); renderView(true); focusLater('.seg-view [aria-pressed="true"]'); } }, icon(ic), word));
     }
     const sec = h('section', { class: 'block block-tasks', 'aria-labelledby': 'b-tasks-t', id: 'b-tasks' },
       h('div', { class: 'block-title block-title-tools' },
-        h('h2', { class: 'bt-text', id: 'b-tasks-t', text: 'Aufgaben' }),
-        h('span', { class: 'lbl', text: cols[0][2].length + ' offen · ' + cols[1][2].length + ' in Arbeit · ' + (d.partial ? d.done_n : cols[2][2].length) + ' erledigt' }),
+        h('h2', { class: 'bt-text', id: 'b-tasks-t', text: tr('Aufgaben') }),
+        h('span', { class: 'lbl', text: tr('{open} offen · {doing} in Arbeit · {done} erledigt', { open: cols[0][2].length, doing: cols[1][2].length, done: d.partial ? d.done_n : cols[2][2].length }) }),
         toggle));
     if (!editable && !d.partial && d.can_edit === false) {
-      sec.append(h('p', { class: 'block-hint', text: 'Ändern können nur Beteiligte. Du siehst die Aufgaben nur.' }));
+      sec.append(h('p', { class: 'block-hint', text: tr('Ändern können nur Beteiligte. Du siehst die Aufgaben nur.') }));
     }
     const board = h('div', { class: 'board' + (S.boardMode === 'list' ? ' is-list' : '') });
     for (const [cid, cname, items] of cols) {
@@ -1356,14 +1395,14 @@
       const shown = all ? items : items.slice(0, limit);
       const ul = h('ul', { class: 'cards' });
       for (const t of shown) ul.append(taskCard(d, t, editable));
-      if (!items.length) ul.append(h('li', { class: 'col-empty', text: cid === 'doing' ? 'Gerade läuft nichts.' : cid === 'done' ? 'Noch nichts erledigt.' : 'Nichts offen.' }));
+      if (!items.length) ul.append(h('li', { class: 'col-empty', text: cid === 'doing' ? tr('Gerade läuft nichts.') : cid === 'done' ? tr('Noch nichts erledigt.') : tr('Nichts offen.') }));
       const more = items.length > limit
-        ? btn(all ? 'Weniger zeigen' : 'Alle ' + items.length + ' zeigen', { class: 'btn btn-quiet col-more', 'aria-expanded': String(!!all),
+        ? btn(all ? tr('Weniger zeigen') : tr('Alle {n} zeigen', { n: items.length }), { class: 'btn btn-quiet col-more', 'aria-expanded': String(!!all),
           onclick: () => { S.showAll[cid] = !all; renderView(true); focusLater('#col-' + cid + ' .col-more'); } })
         : null;
       board.append(h('section', { class: 'col col-' + cid, id: 'col-' + cid, 'aria-labelledby': 'col-' + cid + '-t' },
         h('h3', { class: 'col-head', id: 'col-' + cid + '-t' }, h('span', { text: cname }), h('span', { class: 'lbl', text: String(items.length) })),
-        ul, cid === 'done' && !all && items.length > limit ? h('p', { class: 'col-note', text: 'Die letzten ' + limit + ' von ' + items.length + '.' }) : null, more));
+        ul, cid === 'done' && !all && items.length > limit ? h('p', { class: 'col-note', text: tr('Die letzten {limit} von {n}.', { limit, n: items.length }) }) : null, more));
     }
     sec.append(board);
     return sec;
@@ -1376,10 +1415,10 @@
     const li = h('li', { class: 'tcard' + (t.done ? ' is-done' : ''), 'data-tone': tone, id: 'card-' + safeId(t.ref) },
       h('p', { class: 'tc-text', id: tid, text: t.text }),
       h('p', { class: 'tc-meta' },
-        t.assignee ? h('span', { class: 'who' }, h('span', { class: 'kz', text: t.assignee }), ' ', nameOf(t.assignee)) : h('span', { class: 'who dim', text: 'Niemand zuständig' }),
+        t.assignee ? h('span', { class: 'who' }, h('span', { class: 'kz', text: t.assignee }), ' ', nameOf(t.assignee)) : h('span', { class: 'who dim', text: tr('Niemand zuständig') }),
         dueEl(due),
         h('span', { class: 'by' }, originEl(t)),
-        S.boardMode === 'list' ? tag(t.done ? 'erledigt' : t.doing ? 'in Arbeit' : 'offen', t.done ? 'tag-ok' : t.doing ? '' : 'tag-open', t.doing ? 'info' : null) : null));
+        S.boardMode === 'list' ? tag(t.done ? tr('erledigt') : t.doing ? tr('in Arbeit') : tr('offen'), t.done ? 'tag-ok' : t.doing ? '' : 'tag-open', t.doing ? 'info' : null) : null));
     if (!editable) return li;
 
     const text = t.text;
@@ -1399,30 +1438,30 @@
       return b;
     };
     if (t.done) {
-      bar.append(B('Wieder öffnen', 'undo', 'reopen'));
+      bar.append(B(tr('Wieder öffnen'), 'undo', 'reopen'));
     } else {
-      bar.append(t.doing ? B('Pausieren', 'pause', 'stop') : B('Starten', 'play', 'start'), B('Erledigt', 'done', 'done', 'btn-done'));
+      bar.append(t.doing ? B(tr('Pausieren'), 'pause', 'stop') : B(tr('Starten'), 'play', 'start'), B(tr('Erledigt'), 'done', 'done', 'btn-done'));
       // Weitere Aktionen
       const mid = 'menu-' + safeId(t.ref);
       const dueIn = h('input', { type: 'date', class: 'input input-sm', id: 'due-' + safeId(t.ref) });
       dueIn.value = t.due ? String(t.due).slice(0, 10) : '';
       const items = h('div', { class: 'menu-body', id: mid });
-      items.append(btn('Auftrag für Claude', { class: 'btn btn-quiet menu-item', 'aria-describedby': tid,
-        title: 'Text für die Claude-Sitzung des Projekts, ohne den Status zu ändern', onclick: () => run('prompt') }));
-      if (t.assignee !== me()) items.append(btn('Mir zuweisen', { class: 'btn btn-quiet menu-item', 'aria-describedby': tid, onclick: () => run('assign_me') }));
-      if (t.assignee) items.append(btn('Zuständigkeit entfernen', { class: 'btn btn-quiet menu-item', 'aria-describedby': tid, onclick: () => run('unassign') }));
+      items.append(btn(tr('Auftrag für Claude'), { class: 'btn btn-quiet menu-item', 'aria-describedby': tid,
+        title: tr('Text für die Claude-Sitzung des Projekts, ohne den Status zu ändern'), onclick: () => run('prompt') }));
+      if (t.assignee !== me()) items.append(btn(tr('Mir zuweisen'), { class: 'btn btn-quiet menu-item', 'aria-describedby': tid, onclick: () => run('assign_me') }));
+      if (t.assignee) items.append(btn(tr('Zuständigkeit entfernen'), { class: 'btn btn-quiet menu-item', 'aria-describedby': tid, onclick: () => run('unassign') }));
       const dueForm = h('form', { class: 'menu-due' },
-        h('label', { class: 'field-label', for: 'due-' + safeId(t.ref), text: 'Termin' }),
-        h('div', { class: 'menu-due-row' }, dueIn, btn('Speichern', { type: 'submit', class: 'btn btn-sm', 'aria-describedby': tid })));
+        h('label', { class: 'field-label', for: 'due-' + safeId(t.ref), text: tr('Termin') }),
+        h('div', { class: 'menu-due-row' }, dueIn, btn(tr('Speichern'), { type: 'submit', class: 'btn btn-sm', 'aria-describedby': tid })));
       dueForm.addEventListener('submit', (e) => {
         e.preventDefault();
-        if (!dueIn.value) { toast('Wähl ein Datum oder nimm „Termin entfernen“.', 'error'); focusLater(dueIn); return; }
+        if (!dueIn.value) { toast(tr('Wähl ein Datum oder nimm „Termin entfernen“.'), 'error'); focusLater(dueIn); return; }
         run('due', dueIn.value);
       });
       items.append(dueForm);
-      if (t.due) items.append(btn('Termin entfernen', { class: 'btn btn-quiet menu-item', 'aria-describedby': tid, onclick: () => run('due', '') }));
+      if (t.due) items.append(btn(tr('Termin entfernen'), { class: 'btn btn-quiet menu-item', 'aria-describedby': tid, onclick: () => run('due', '') }));
       const det = h('details', { class: 'menu' },
-        h('summary', { class: 'btn btn-sm btn-quiet menu-btn', 'aria-label': 'Weitere Aktionen', 'aria-describedby': tid }, icon('more'), h('span', { class: 'menu-word', text: 'Mehr' })),
+        h('summary', { class: 'btn btn-sm btn-quiet menu-btn', 'aria-label': tr('Weitere Aktionen'), 'aria-describedby': tid }, icon('more'), h('span', { class: 'menu-word', text: tr('Mehr') })),
         items);
       if (S.menuOpen === t.ref) det.open = true;
       det.addEventListener('toggle', () => {
@@ -1502,60 +1541,60 @@
     const now = list.filter((p) => p.working_now === true).length;
     const v = S.view;
     v.textContent = '';
-    v.append(viewHead('Team', (now ? (now === 1 ? 'Eine Person arbeitet gerade. ' : now + ' Personen arbeiten gerade. ') : '') + 'Wer wie viel offen hat und welche Projekte sich in den letzten 7 Tagen bewegt haben.'));
-    if (!list.length) { v.append(h('p', { class: 'empty', text: 'Noch niemand im Team.' })); return; }
+    v.append(viewHead(tr('Team'), (now ? trn(now, 'Eine Person arbeitet gerade.', '{n} Personen arbeiten gerade.') + ' ' : '') + tr('Wer wie viel offen hat und welche Projekte sich in den letzten 7 Tagen bewegt haben.')));
+    if (!list.length) { v.append(h('p', { class: 'empty', text: tr('Noch niemand im Team.') })); return; }
     const grid = h('div', { class: 'people' });
     for (const p of list) {
       const w = wl.map.get(p.kz) || { open: 0, doing: 0, late: 0 };
       const projs = (p.projects || []).filter((x) => !x.changed || dayKey(x.changed) >= cutoff)
         .sort((a, b) => String(b.changed).localeCompare(String(a.changed)));
       const stat = (n, word, tone) => h('div', { class: 'stat', 'data-tone': n && tone ? tone : null },
-        h('dt', { class: 'lbl', text: word }), h('dd', { class: 'stat-n', text: (wl.exact ? '' : 'mind. ') + n }));
+        h('dt', { class: 'lbl', text: word }), h('dd', { class: 'stat-n', text: wl.exact ? String(n) : tr('mind. {n}', { n }) }));
       const ul = h('ul', { class: 'moves' });
       for (const x of projs) {
         ul.append(h('li', { class: 'move' },
           routeLink({ name: 'projekt', key: x.key }, { class: 'move-link' },
             h('span', { class: 'move-head' }, h('span', { class: 'lbl move-key', text: x.key || '' }), x.changed ? h('span', { class: 'lbl', text: when(x.changed) }) : null),
             h('span', { class: 'move-title', text: x.title || x.key })),
-          x.next ? h('p', { class: 'move-next' }, h('span', { class: 'lbl move-k', text: 'Als Nächstes' }), x.next) : null));
+          x.next ? h('p', { class: 'move-next' }, h('span', { class: 'lbl move-k', text: tr('Als Nächstes') }), x.next) : null));
       }
-      if (!projs.length) ul.append(h('li', { class: 'move move-none' }, h('p', { class: 'move-next', text: 'Keine Bewegung in den letzten 7 Tagen.' })));
+      if (!projs.length) ul.append(h('li', { class: 'move move-none' }, h('p', { class: 'move-next', text: tr('Keine Bewegung in den letzten 7 Tagen.') })));
       grid.append(h('article', { class: 'person card' + (p.working_now === true ? ' is-live' : ''), 'data-tone': p.working_now === true ? 'ok' : null, 'aria-labelledby': 'pn-' + safeId(p.kz) },
         h('div', { class: 'card-head' }, label(p.kz, 'lbl-frame'), presence(p), p.link ? linkTag(p.link) : null),
         h('h2', { class: 'person-name', id: 'pn-' + safeId(p.kz), text: p.name }),
-        h('dl', { class: 'stats', 'aria-label': 'Auslastung' }, stat(w.open, 'Offen', null), stat(w.doing, 'In Arbeit', 'info'), stat(w.late, 'Überfällig', 'danger')),
-        h('p', { class: 'lbl person-count', text: projs.length === 1 ? '1 Projekt in Bewegung' : projs.length + ' Projekte in Bewegung' }),
+        h('dl', { class: 'stats', 'aria-label': tr('Auslastung') }, stat(w.open, tr('Offen'), null), stat(w.doing, tr('In Arbeit'), 'info'), stat(w.late, tr('Überfällig'), 'danger')),
+        h('p', { class: 'lbl person-count', text: trn(projs.length, '1 Projekt in Bewegung', '{n} Projekte in Bewegung') }),
         ul));
     }
     v.append(grid);
     v.append(h('p', { class: 'block-hint team-note', text: wl.exact
-      ? 'Gezählt sind Aufgaben mit eingetragener zuständiger Person in allen Projekten, die du siehst.'
-      : 'Gezählt sind Aufgaben mit eingetragener zuständiger Person. Bei großen Projekten liegen nur die ersten 8 offenen Aufgaben vor, daher „mind.“.' }));
+      ? tr('Gezählt sind Aufgaben mit eingetragener zuständiger Person in allen Projekten, die du siehst.')
+      : tr('Gezählt sind Aufgaben mit eingetragener zuständiger Person. Bei großen Projekten liegen nur die ersten 8 offenen Aufgaben vor, daher „mind.“.') }));
     ensureDetails();
   }
   // Verbindung zu Claude: Stufe aus den Anmeldungen je Programm und den Meldungen der Hooks (Server: connections).
   const LINK = {
-    ok: { text: '✓ Plugin läuft', tone: 'ok', hint: '' },
-    silent: { text: '! Plugin still', tone: 'warn', hint: 'Plugin angemeldet, aber seit 7 Tagen keine Sitzung gemeldet. In Claude Code /mcp öffnen und Dispatchd prüfen, dann Geltungsbereich.' },
-    app: { text: '! Nur Claude-App', tone: 'warn', hint: 'Werkzeuge im Chat gehen. Ohne Plugin in Claude Code laufen keine Hooks, nichts wird automatisch erfasst.' },
-    expired: { text: '✕ Anmeldung abgelaufen', tone: 'danger', hint: 'In Claude die Verbindung zu Dispatchd neu anmelden.' },
-    none: { text: '✕ Nicht verbunden', tone: 'danger', hint: 'Einladung schicken, dann Plugin in Claude Code einrichten.' },
+    ok: { text: tr('✓ Plugin läuft'), tone: 'ok', hint: '' },
+    silent: { text: tr('! Plugin still'), tone: 'warn', hint: tr('Plugin angemeldet, aber seit 7 Tagen keine Sitzung gemeldet. In Claude Code /mcp öffnen und Dispatchd prüfen, dann Geltungsbereich.') },
+    app: { text: tr('! Nur Claude-App'), tone: 'warn', hint: tr('Werkzeuge im Chat gehen. Ohne Plugin in Claude Code laufen keine Hooks, nichts wird automatisch erfasst.') },
+    expired: { text: tr('✕ Anmeldung abgelaufen'), tone: 'danger', hint: tr('In Claude die Verbindung zu Dispatchd neu anmelden.') },
+    none: { text: tr('✕ Nicht verbunden'), tone: 'danger', hint: tr('Einladung schicken, dann Plugin in Claude Code einrichten.') },
   };
   function linkTag(level) { const l = LINK[level] || LINK.none; return h('span', { class: 'tag tag-link', 'data-tone': l.tone, title: l.hint || null, text: l.text }); }
   function presence(p, small) {
-    if (p.working_now === true) return h('span', { class: 'presence is-live' + (small ? ' is-small' : ''), 'data-tone': 'ok' }, h('span', { class: 'live-dot', 'aria-hidden': 'true' }), h('span', { class: 'lbl', text: 'arbeitet gerade' }));
-    if (p.working_now === false) return h('span', { class: 'presence' + (small ? ' is-small' : '') }, h('span', { class: 'lbl lbl-dim', text: 'keine Sitzung' }));
+    if (p.working_now === true) return h('span', { class: 'presence is-live' + (small ? ' is-small' : ''), 'data-tone': 'ok' }, h('span', { class: 'live-dot', 'aria-hidden': 'true' }), h('span', { class: 'lbl', text: tr('arbeitet gerade') }));
+    if (p.working_now === false) return h('span', { class: 'presence' + (small ? ' is-small' : '') }, h('span', { class: 'lbl lbl-dim', text: tr('keine Sitzung') }));
     return null;
   }
 
   /* ---------- Aktivität ---------- */
 
   const KINDS = {
-    done: { word: 'Erledigt', icon: 'done', cls: 'k-done', tone: 'ok' },
-    new: { word: 'Neu offen', icon: 'new', cls: 'k-new', tone: 'warn' },
-    decision: { word: 'Entschieden', icon: 'decision', cls: 'k-decision', tone: 'info' },
-    project_new: { word: 'Angelegt', icon: 'project_new', cls: 'k-project', tone: 'clay' },
-    stand: { word: 'Stand', icon: 'activity', cls: 'k-stand' },
+    done: { word: tr('Erledigt'), icon: 'done', cls: 'k-done', tone: 'ok' },
+    new: { word: tr('Neu offen'), icon: 'new', cls: 'k-new', tone: 'warn' },
+    decision: { word: tr('Entschieden'), icon: 'decision', cls: 'k-decision', tone: 'info' },
+    project_new: { word: tr('Angelegt'), icon: 'project_new', cls: 'k-project', tone: 'clay' },
+    stand: { word: tr('Stand'), icon: 'activity', cls: 'k-stand' },
   };
 
   function eventItem(it, withDay) {
@@ -1565,7 +1604,7 @@
       h('time', { class: 'ev-time lbl', datetime: it.time, text: withDay ? when(it.time) : hm(it.time) }),
       h('span', { class: 'kind' }, icon(k.icon), h('span', { text: k.word })),
       h('p', { class: 'ev-text' }, it.text,
-        w.kz || w.name ? h('span', { class: 'hand lbl', text: 'von ' + whoWord(w.kz, w.via, w.name) }) : null));
+        w.kz || w.name ? h('span', { class: 'hand lbl', text: tr('von {who}', { who: whoWord(w.kz, w.via, w.name) }) }) : null));
   }
 
   function renderAktivitaet(force) {
@@ -1575,8 +1614,8 @@
     S.sigs.view = sig;
     const v = S.view;
     v.textContent = '';
-    v.append(viewHead('Aktivität', 'Was sich in den Projekten getan hat und von wem.'));
-    if (!items.length) { v.append(h('p', { class: 'empty', text: 'Noch nichts passiert.' })); return; }
+    v.append(viewHead(tr('Aktivität'), tr('Was sich in den Projekten getan hat und von wem.')));
+    if (!items.length) { v.append(h('p', { class: 'empty', text: tr('Noch nichts passiert.') })); return; }
 
     const days = [];
     for (const it of items) {
@@ -1600,7 +1639,7 @@
       }
       ol.append(h('li', { class: 'day' },
         h('div', { class: 'day-head' }, h('h2', { class: 'day-title', text: dayTitle(d.key) }),
-          h('span', { class: 'lbl', text: dateOnly.format(new Date(d.key + 'T12:00:00Z')) + '\n' + n + ' ' + plural(n, 'Eintrag', 'Einträge') })),
+          h('span', { class: 'lbl', text: dateOnly.format(new Date(d.key + 'T12:00:00Z')) + '\n' + trn(n, '{n} Eintrag', '{n} Einträge') })),
         groups));
     }
     v.append(ol);
@@ -1615,7 +1654,7 @@
       S.sigs.admin = null;
       S.view.textContent = '';
       const body = h('div', { class: 'sec-body' });
-      S.view.append(viewHead('Verwaltung', 'Personen, Geräte und die Verbindung zu Claude.'), body);
+      S.view.append(viewHead(tr('Verwaltung'), tr('Personen, Geräte und die Verbindung zu Claude.')), body);
       S.adm = { body };
     }
     renderAdmin(force);
@@ -1634,57 +1673,57 @@
     const draft = { kz: kzIn ? kzIn.value : '', name: nameIn ? nameIn.value : '' };
     body.textContent = '';
     if (!a) {
-      body.append(h('p', { class: 'empty', text: S.adminError ? 'Die Verwaltung konnte nicht geladen werden.' : 'Wird geladen …' }));
+      body.append(h('p', { class: 'empty', text: S.adminError ? tr('Die Verwaltung konnte nicht geladen werden.') : tr('Wird geladen …') }));
       return;
     }
 
     // Personen
-    const pBlock = h('div', { class: 'block' }, h('h2', { class: 'block-title', text: 'Personen' }));
+    const pBlock = h('div', { class: 'block' }, h('h2', { class: 'block-title', text: tr('Personen') }));
     const ul = h('ul', { class: 'group admin-people' });
     for (const p of a.people || []) {
       const busy = S.busy.has('p:' + p.kz);
       const confirming = S.confirmLock === p.kz;
       const actions = h('div', { class: 'row-actions' });
       if (confirming) {
-        actions.append(h('p', { class: 'confirm-q', text: p.name + ' sperren? Die Geräte verlieren den Zugang.' }),
-          btn('Sperren', { class: 'btn btn-danger', disabled: busy, onclick: () => setActive(p, false) }),
-          btn('Abbrechen', { class: 'btn btn-quiet', disabled: busy, onclick: () => { S.confirmLock = null; renderAdmin(true); focusLater('#lock-' + p.kz); } }));
+        actions.append(h('p', { class: 'confirm-q', text: tr('{name} sperren? Die Geräte verlieren den Zugang.', { name: p.name }) }),
+          btn(tr('Sperren'), { class: 'btn btn-danger', disabled: busy, onclick: () => setActive(p, false) }),
+          btn(tr('Abbrechen'), { class: 'btn btn-quiet', disabled: busy, onclick: () => { S.confirmLock = null; renderAdmin(true); focusLater('#lock-' + p.kz); } }));
       } else {
         actions.append(
-          btn('Einladung erzeugen', { class: 'btn', disabled: busy || !p.active, onclick: () => invite(p) }),
+          btn(tr('Einladung erzeugen'), { class: 'btn', disabled: busy || !p.active, onclick: () => invite(p) }),
           p.active
-            ? btn('Sperren', { class: 'btn btn-quiet', id: 'lock-' + p.kz, disabled: busy, onclick: () => { S.confirmLock = p.kz; renderAdmin(true); } })
-            : btn('Freigeben', { class: 'btn btn-quiet', id: 'lock-' + p.kz, disabled: busy, onclick: () => setActive(p, true) }));
+            ? btn(tr('Sperren'), { class: 'btn btn-quiet', id: 'lock-' + p.kz, disabled: busy, onclick: () => { S.confirmLock = p.kz; renderAdmin(true); } })
+            : btn(tr('Freigeben|person'), { class: 'btn btn-quiet', id: 'lock-' + p.kz, disabled: busy, onclick: () => setActive(p, true) }));
       }
       const li = h('li', { class: 'row row-admin' + (p.active ? '' : ' is-off'), 'data-tone': p.active ? null : 'danger' },
         h('div', { class: 'row-main' },
           h('p', { class: 'row-title' }, h('span', { class: 'kz', text: p.kz }), ' ', p.name,
-            p.role === 'admin' ? tag('verwaltet', 'tag-dim') : null,
-            !p.active ? tag('gesperrt', 'tag-no', 'danger') : null),
+            p.role === 'admin' ? tag(tr('verwaltet'), 'tag-dim') : null,
+            !p.active ? tag(tr('gesperrt'), 'tag-no', 'danger') : null),
           h('p', { class: 'row-meta' },
-            h('span', { text: (p.devices || 0) + ' ' + plural(p.devices || 0, 'Gerät', 'Geräte') }),
-            h('span', { text: p.last_seen ? 'zuletzt da ' + when(p.last_seen) : 'noch nie angemeldet' })),
+            h('span', { text: trn(p.devices || 0, '{n} Gerät', '{n} Geräte') }),
+            h('span', { text: p.last_seen ? tr('zuletzt da {when}', { when: when(p.last_seen) }) : tr('noch nie angemeldet') })),
           // Signal: Kommt aus Claude etwas an? Stille fällt hier auf, nicht beim Kollegen.
           h('p', { class: 'row-meta signal' }, linkTag((p.link || {}).level),
             (LINK[(p.link || {}).level] || LINK.none).hint ? h('span', { text: (LINK[(p.link || {}).level] || LINK.none).hint }) : null),
           h('p', { class: 'row-meta signal' },
-            h('span', { text: p.link && p.link.code_at ? 'Claude Code zuletzt angemeldet ' + when(p.link.code_at) : 'Claude Code nie angemeldet' }),
-            h('span', { text: p.link && p.link.app_at ? 'Claude-App zuletzt angemeldet ' + when(p.link.app_at) : 'Claude-App nie angemeldet' })),
+            h('span', { text: p.link && p.link.code_at ? tr('Claude Code zuletzt angemeldet {when}', { when: when(p.link.code_at) }) : tr('Claude Code nie angemeldet') }),
+            h('span', { text: p.link && p.link.app_at ? tr('Claude-App zuletzt angemeldet {when}', { when: when(p.link.app_at) }) : tr('Claude-App nie angemeldet') })),
           h('p', { class: 'row-meta signal' },
-            h('span', { text: p.claude_seen ? 'Plugin zuletzt ' + when(p.claude_seen) : 'Plugin noch nie gemeldet' }),
-            p.sessions_14d ? h('span', { text: p.reported_14d + ' von ' + p.sessions_14d + ' Sitzungen eingetragen (14 Tage)' }) : null,
-            p.direct_14d ? h('span', { text: p.direct_14d + ' ' + plural(p.direct_14d, 'Roadmap-Änderung', 'Roadmap-Änderungen') + ' aus Claude (14 Tage)' }) : null,
-            h('span', { text: p.git_seen ? 'Roadmap zuletzt geändert ' + when(p.git_seen) : 'keine Roadmap-Änderung in git' }))),
+            h('span', { text: p.claude_seen ? tr('Plugin zuletzt {when}', { when: when(p.claude_seen) }) : tr('Plugin noch nie gemeldet') }),
+            p.sessions_14d ? h('span', { text: tr('{done} von {total} Sitzungen eingetragen (14 Tage)', { done: p.reported_14d, total: p.sessions_14d }) }) : null,
+            p.direct_14d ? h('span', { text: trn(p.direct_14d, '{n} Roadmap-Änderung aus Claude (14 Tage)', '{n} Roadmap-Änderungen aus Claude (14 Tage)') }) : null,
+            h('span', { text: p.git_seen ? tr('Roadmap zuletzt geändert {when}', { when: when(p.git_seen) }) : tr('keine Roadmap-Änderung in git') }))),
         actions);
       ul.append(li);
       const link = S.invites.get(p.kz);
       if (link) {
         const code = h('code', { class: 'secret', text: link });
-        ul.append(h('li', { class: 'invite', role: 'group', 'aria-label': 'Einladung für ' + p.name },
-          h('div', { class: 'card-head' }, label('Einladung ' + p.kz, 'lbl-frame'), label('Nur jetzt sichtbar')),
-          h('p', { class: 'invite-hint', text: 'Schick diesen Link an ' + p.name + '. Er gilt 7 Tage und ist nur einmal nutzbar. Nach dem Schließen ist er hier nicht mehr zu sehen.' }),
-          h('div', { class: 'copy-line' }, code, copyBtn(() => link, 'Einladungs-Link'),
-            btn('Schließen', { class: 'btn btn-quiet', onclick: () => { S.invites.delete(p.kz); renderAdmin(true); } }))));
+        ul.append(h('li', { class: 'invite', role: 'group', 'aria-label': tr('Einladung für {name}', { name: p.name }) },
+          h('div', { class: 'card-head' }, label(tr('Einladung {kz}', { kz: p.kz }), 'lbl-frame'), label(tr('Nur jetzt sichtbar'))),
+          h('p', { class: 'invite-hint', text: tr('Schick diesen Link an {name}. Er gilt 7 Tage und ist nur einmal nutzbar. Nach dem Schließen ist er hier nicht mehr zu sehen.', { name: p.name }) }),
+          h('div', { class: 'copy-line' }, code, copyBtn(() => link, tr('Einladungs-Link')),
+            btn(tr('Schließen'), { class: 'btn btn-quiet', onclick: () => { S.invites.delete(p.kz); renderAdmin(true); } }))));
       }
     }
     pBlock.append(ul);
@@ -1697,42 +1736,42 @@
     nm.value = draft.name;
     const addBusy = S.busy.has('add');
     const form = h('form', { class: 'add-form', 'aria-labelledby': 'add-t' },
-      h('div', { class: 'field' }, h('label', { class: 'field-label', for: 'new-kz', text: 'Kürzel' }), kz),
-      h('div', { class: 'field field-grow' }, h('label', { class: 'field-label', for: 'new-name', text: 'Name' }), nm),
-      btn(addBusy ? 'Wird angelegt …' : 'Person anlegen', { type: 'submit', class: 'btn btn-ink', disabled: addBusy }));
+      h('div', { class: 'field' }, h('label', { class: 'field-label', for: 'new-kz', text: tr('Kürzel') }), kz),
+      h('div', { class: 'field field-grow' }, h('label', { class: 'field-label', for: 'new-name', text: tr('Name') }), nm),
+      btn(addBusy ? tr('Wird angelegt …') : tr('Person anlegen'), { type: 'submit', class: 'btn btn-ink', disabled: addBusy }));
     form.addEventListener('submit', (e) => { e.preventDefault(); addPerson(kz.value.trim().toUpperCase(), nm.value.trim()); });
-    body.append(h('div', { class: 'block' }, h('h2', { class: 'block-title', id: 'add-t', text: 'Person anlegen' }), form));
+    body.append(h('div', { class: 'block' }, h('h2', { class: 'block-title', id: 'add-t', text: tr('Person anlegen') }), form));
 
     // Claude verbinden
     const c = a.connect || {};
     const json = JSON.stringify(c.managed_settings || {}, null, 2);
     const conn = h('div', { class: 'connect card' },
-      h('div', { class: 'card-head' }, label('Claude verbinden', 'lbl-frame'), label('3 Angaben')),
-      h('p', { class: 'connect-intro', text: 'Diese Angaben braucht Claude, damit Sitzungen an Dispatchd melden. Du trägst sie einmal für alle ein.' }),
+      h('div', { class: 'card-head' }, label(tr('Claude verbinden'), 'lbl-frame'), label(tr('3 Angaben'))),
+      h('p', { class: 'connect-intro', text: tr('Diese Angaben braucht Claude, damit Sitzungen an Dispatchd melden. Du trägst sie einmal für alle ein.') }),
       h('dl', { class: 'connect-list' },
-        connectItem('Connector-Adresse', h('code', { class: 'secret', text: c.connector_url || '' }), () => c.connector_url || ''),
-        connectItem('Connector-Name', h('code', { class: 'secret', text: c.connector_name || '' }), () => c.connector_name || ''),
-        connectItem('Verwaltete Einstellungen', h('pre', { class: 'json', tabindex: '0', 'aria-label': 'Verwaltete Einstellungen als JSON' }, h('code', { text: json })), () => json)));
-    body.append(h('div', { class: 'block' }, h('h2', { class: 'block-title', text: 'Claude verbinden' }), conn));
+        connectItem(tr('Connector-Adresse'), h('code', { class: 'secret', text: c.connector_url || '' }), () => c.connector_url || ''),
+        connectItem(tr('Connector-Name'), h('code', { class: 'secret', text: c.connector_name || '' }), () => c.connector_name || ''),
+        connectItem(tr('Verwaltete Einstellungen'), h('pre', { class: 'json', tabindex: '0', 'aria-label': tr('Verwaltete Einstellungen als JSON') }, h('code', { text: json })), () => json)));
+    body.append(h('div', { class: 'block' }, h('h2', { class: 'block-title', text: tr('Claude verbinden') }), conn));
 
     // Protokoll
     const audit = (a.audit || []).slice().sort((x, y) => String(y.ts).localeCompare(String(x.ts)));
-    const aBlock = h('div', { class: 'block' }, h('h2', { class: 'block-title', text: 'Letzte Vorgänge' }));
-    if (!audit.length) aBlock.append(h('p', { class: 'empty', text: 'Noch keine Vorgänge.' }));
+    const aBlock = h('div', { class: 'block' }, h('h2', { class: 'block-title', text: tr('Letzte Vorgänge') }));
+    if (!audit.length) aBlock.append(h('p', { class: 'empty', text: tr('Noch keine Vorgänge.') }));
     else {
       const tbody = h('tbody');
       for (const r of audit) {
         const okRes = /^(ok|granted|on|off)$/.test(String(r.result || ''));
         tbody.append(h('tr', { class: okRes ? null : 'is-bad', 'data-tone': /^rejected/.test(String(r.result || '')) ? 'danger' : null },
-          h('td', { 'data-k': 'Zeit' }, h('time', { datetime: r.ts, text: when(r.ts) })),
-          h('td', { 'data-k': 'Wer', class: 'mono', text: r.actor || '' }),
-          h('td', { 'data-k': 'Vorgang', class: 'mono', text: r.action || '' }),
-          h('td', { 'data-k': 'Ziel', class: 'mono', text: r.target || '–' }),
-          h('td', { 'data-k': 'Ergebnis', class: 'mono res', text: r.result || '' })));
+          h('td', { 'data-k': tr('Zeit') }, h('time', { datetime: r.ts, text: when(r.ts) })),
+          h('td', { 'data-k': tr('Wer'), class: 'mono', text: r.actor || '' }),
+          h('td', { 'data-k': tr('Vorgang'), class: 'mono', text: r.action || '' }),
+          h('td', { 'data-k': tr('Ziel|audit'), class: 'mono', text: r.target || '–' }),
+          h('td', { 'data-k': tr('Ergebnis'), class: 'mono res', text: r.result || '' })));
       }
       aBlock.append(h('div', { class: 'table-wrap' }, h('table', { class: 'audit' },
-        h('caption', { class: 'sr-only', text: 'Protokoll der letzten Vorgänge' }),
-        h('thead', null, h('tr', null, ['Zeit', 'Wer', 'Vorgang', 'Ziel', 'Ergebnis'].map((t) => h('th', { scope: 'col', text: t })))),
+        h('caption', { class: 'sr-only', text: tr('Protokoll der letzten Vorgänge') }),
+        h('thead', null, h('tr', null, ['Zeit', 'Wer', 'Vorgang', 'Ziel|audit', 'Ergebnis'].map((x) => h('th', { scope: 'col', text: tr(x) })))),
         tbody)));
     }
     body.append(aBlock);
@@ -1748,27 +1787,27 @@
     S.busy.delete(busyKey);
     if (!res.ok && res.data.status === 401) { showGate(); return res; }
     if (res.ok && okText) toast(res.data.message || okText);
-    if (!res.ok) toast(res.data.message || 'Das hat nicht geklappt. Versuch es noch einmal.', 'error');
+    if (!res.ok) toast(res.data.message || tr('Das hat nicht geklappt. Versuch es noch einmal.'), 'error');
     return res;
   }
   async function invite(p) {
     const res = await adminCall(() => api.adminInvite(p.kz), 'p:' + p.kz, null);
     if (res.ok && res.data.link) {
       S.invites.set(p.kz, res.data.link);
-      toast('Einladung für ' + p.name + ' erzeugt. Der Link steht unter der Person.');
+      toast(tr('Einladung für {name} erzeugt. Der Link steht unter der Person.', { name: p.name }));
     }
     renderAdmin(true);
   }
   async function setActive(p, active) {
-    const res = await adminCall(() => api.adminActive(p.kz, active), 'p:' + p.kz, active ? p.name + ' ist freigegeben.' : p.name + ' ist gesperrt.');
+    const res = await adminCall(() => api.adminActive(p.kz, active), 'p:' + p.kz, active ? tr('{name} ist freigegeben.', { name: p.name }) : tr('{name} ist gesperrt.', { name: p.name }));
     if (res.ok) S.confirmLock = null;
     await loadAdmin();
     renderAdmin(true);
     focusLater('#lock-' + p.kz);
   }
   async function addPerson(kz, name) {
-    if (!kz || !name) { toast('Bitte Kürzel und Name eintragen.', 'error'); return; }
-    const res = await adminCall(() => api.adminPerson(kz, name), 'add', name + ' ist angelegt. Erzeuge jetzt eine Einladung.');
+    if (!kz || !name) { toast(tr('Bitte Kürzel und Name eintragen.'), 'error'); return; }
+    const res = await adminCall(() => api.adminPerson(kz, name), 'add', tr('{name} ist angelegt. Erzeuge jetzt eine Einladung.', { name }));
     if (res.ok) {
       const a = document.getElementById('new-kz');
       const b = document.getElementById('new-name');
@@ -1789,18 +1828,18 @@
     nav.textContent = '';
     app.textContent = '';
     app.append(h('section', { class: 'gate', 'aria-labelledby': 'gate-t' },
-      h('div', { class: 'card-head' }, label('Zugang', 'lbl-frame'), label('nicht angemeldet')),
-      h('h1', { class: 'gate-title', id: 'gate-t', text: 'Dieses Gerät ist nicht angemeldet.' }),
-      h('p', { class: 'gate-text', text: 'Öffne auf diesem Gerät den Einladungs-Link, den du bekommen hast. Hast du keinen, frag die Person, die Dispatchd bei euch verwaltet.' }),
-      btn('Erneut prüfen', { class: 'btn btn-ink', onclick: () => load(true, true) })));
+      h('div', { class: 'card-head' }, label(tr('Zugang'), 'lbl-frame'), label(tr('nicht angemeldet'))),
+      h('h1', { class: 'gate-title', id: 'gate-t', text: tr('Dieses Gerät ist nicht angemeldet.') }),
+      h('p', { class: 'gate-text', text: tr('Öffne auf diesem Gerät den Einladungs-Link, den du bekommen hast. Hast du keinen, frag die Person, die Dispatchd bei euch verwaltet.') }),
+      btn(tr('Erneut prüfen'), { class: 'btn btn-ink', onclick: () => load(true, true) })));
   }
   function showError(e) {
     app.textContent = '';
     app.append(h('section', { class: 'gate', 'aria-labelledby': 'gate-t', role: 'alert' },
-      h('div', { class: 'card-head' }, label('Fehler', 'lbl-frame'), label('keine Daten')),
-      h('h1', { class: 'gate-title', id: 'gate-t', text: 'Die Übersicht konnte nicht geladen werden.' }),
-      h('p', { class: 'gate-text', text: (e && e.message) || 'Der Server antwortet gerade nicht. Prüfe die Verbindung und versuch es noch einmal.' }),
-      btn('Noch einmal laden', { class: 'btn btn-ink', onclick: () => load(true, true) })));
+      h('div', { class: 'card-head' }, label(tr('Fehler'), 'lbl-frame'), label(tr('keine Daten'))),
+      h('h1', { class: 'gate-title', id: 'gate-t', text: tr('Die Übersicht konnte nicht geladen werden.') }),
+      h('p', { class: 'gate-text', text: (e && e.message) || tr('Der Server antwortet gerade nicht. Prüfe die Verbindung und versuch es noch einmal.') }),
+      btn(tr('Noch einmal laden'), { class: 'btn btn-ink', onclick: () => load(true, true) })));
   }
 
   /* ---------- Laden ---------- */
@@ -1835,7 +1874,7 @@
       if (e && e.status === 401) { S.loading = false; showGate(); return; }
       S.loadFailed = true;
       if (!S.built) showError(e);
-      else if (manual) toast('Aktualisieren hat nicht geklappt. Versuch es gleich noch einmal.', 'error');
+      else if (manual) toast(tr('Aktualisieren hat nicht geklappt. Versuch es gleich noch einmal.'), 'error');
     }
     S.loading = false;
     if (S.built) renderStatus();
@@ -1849,7 +1888,7 @@
       if (S.project && S.project.key === key) { S.project.data = d; S.project.error = null; }
     } catch (e) {
       if (e && e.status === 401) throw e;
-      if (S.project && S.project.key === key && e && e.status === 404) S.project.error = { status: 404, message: e.message || 'Dieses Projekt gibt es nicht.' };
+      if (S.project && S.project.key === key && e && e.status === 404) S.project.error = { status: 404, message: e.message || tr('Dieses Projekt gibt es nicht.') };
     }
   }
 
@@ -1894,8 +1933,8 @@
     const host = document.querySelector('.bar-in');
     if (!host) return;
     prefsEl = h('div', { class: 'prefs' });
-    const seg = h('div', { class: 'seg seg-mini', role: 'group', 'aria-label': 'Farbschema' });
-    for (const [val, word, ic] of [['light', 'Hell', 'sun'], ['dark', 'Dunkel', 'moon']]) {
+    const seg = h('div', { class: 'seg seg-mini', role: 'group', 'aria-label': tr('Farbschema') });
+    for (const [val, word, ic] of [['light', tr('Hell'), 'sun'], ['dark', tr('Dunkel'), 'moon']]) {
       const b = h('button', { type: 'button', class: 'seg-btn pref-btn', 'data-theme-val': val, 'aria-label': word, title: word }, icon(ic), h('span', { class: 'pref-word', text: word }));
       b.addEventListener('click', () => { root.setAttribute('data-theme', val); store('dispatchd.theme', val); syncPrefs(); });
       seg.append(b);

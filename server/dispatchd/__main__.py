@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 
+from dispatchd import i18n
 from dispatchd.config import Config
 from dispatchd.store import Store
 
@@ -49,6 +50,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     config = Config.from_env()
+    i18n.use(config.lang)
     if args.cmd == "serve":
         import uvicorn
 

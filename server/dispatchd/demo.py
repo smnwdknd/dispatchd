@@ -7,6 +7,9 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from dispatchd import i18n, roadmap
+from dispatchd.i18n import tr
+
 TEMPLATE = """---
 projekt: <Name>
 mitglieder: []
@@ -25,12 +28,32 @@ angelegt: JJJJ-MM-TT
 ## Entscheidungen
 """
 
+TEMPLATE_EN = """---
+project: <Name>
+members: []
+status: active
+created: YYYY-MM-DD
+---
+
+# <Name>
+
+## Goal
+
+## Status
+
+## Open
+
+## Decisions
+"""
+
 
 def _project(title: str, members: str, open_items: list[str]) -> str:
     items = "".join(f"- [ ] {x}\n" for x in open_items)
-    return (f"---\nprojekt: {title}\nmitglieder: [{members}]\nstatus: aktiv\nangelegt: 2026-11-12\n---\n\n"
-            f"# {title}\n\n## Ziel\nBeispielprojekt für den Probebetrieb.\n\n## Stand\nAngelegt.\n\n"
-            f"## Offen\n{items}\n## Entscheidungen\n- 2026-11-12: Probebetrieb mit Beispieldaten.\n")
+    return (f"---\n{roadmap.field('projekt')}: {title}\n{roadmap.field('mitglieder')}: [{members}]\n"
+            f"status: {tr('aktiv')}\n{roadmap.field('angelegt')}: 2026-11-12\n---\n\n"
+            f"# {title}\n\n## {tr('Ziel')}\n{tr('Beispielprojekt für den Probebetrieb.')}\n\n"
+            f"## {tr('Stand')}\n{tr('Angelegt.')}\n\n"
+            f"## {tr('Offen')}\n{items}\n## {tr('Entscheidungen')}\n- 2026-11-12: {tr('Probebetrieb mit Beispieldaten.')}\n")
 
 
 def make_demo_repo(path: str) -> str:
@@ -47,10 +70,10 @@ def make_demo_repo(path: str) -> str:
         seed = Path(tmp)
         git("init", "--quiet", "-b", "main", ".", cwd=seed)
         files = {
-            "projekte/_vorlage/roadmap.md": TEMPLATE,
-            "projekte/CD/probe-eins/roadmap.md": _project("Probe eins", "CD", ["Ersten Bericht senden"]),
-            "projekte/AB-CD/probe-gemeinsam/roadmap.md": _project("Probe gemeinsam", "CD, AB",
-                                                                  ["Vorschlag hin und zurück testen"]),
+            "projekte/_vorlage/roadmap.md": TEMPLATE_EN if i18n.lang() == "en" else TEMPLATE,
+            f"projekte/CD/{tr('probe-eins')}/roadmap.md": _project(tr("Probe eins"), "CD", [tr("Ersten Bericht senden")]),
+            f"projekte/AB-CD/{tr('probe-gemeinsam')}/roadmap.md": _project(
+                tr("Probe gemeinsam"), "CD, AB", [tr("Vorschlag hin und zurück testen")]),
         }
         for rel, text in files.items():
             f = seed / rel
@@ -58,6 +81,6 @@ def make_demo_repo(path: str) -> str:
             f.write_text(text, encoding="utf-8")
         git("add", "-A", cwd=seed)
         git("-c", "user.name=dispatchd", "-c", "user.email=dispatchd@localhost", "commit", "--quiet", "-m",
-            "Demo-Ablage", cwd=seed)
+            tr("Demo-Ablage"), cwd=seed)
         git("push", "--quiet", str(origin), "main", cwd=seed)
     return str(origin)

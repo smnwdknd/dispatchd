@@ -28,6 +28,7 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from dispatchd.config import Config
+from dispatchd.i18n import tr
 from dispatchd.store import ACCESS_TTL, DEVICE_TTL, Store, digest, epoch
 
 SCOPE = "dispatchd"
@@ -258,9 +259,19 @@ class Web:
                             secure=not self.config.dev, httponly=True, samesite="lax")
 
     def not_signed_in(self) -> HTMLResponse:
-        return self.page("Nicht angemeldet",
-                         "<p>Dieses Gerät ist nicht angemeldet. Öffnen Sie Ihren Einladungslink "
-                         "oder geben Sie einen Code von einem angemeldeten Gerät ein.</p>", 401)
+        return self.page(tr("Nicht angemeldet"),
+                         tr("<p>Dieses Gerät ist nicht angemeldet. Öffnen Sie Ihren Einladungslink "
+                            "oder geben Sie einen Code von einem angemeldeten Gerät ein.</p>"), 401)
+
+    def _invite_invalid(self) -> HTMLResponse:
+        return self.page(tr("Einladung ungültig"), tr("<p>Dieser Link ist abgelaufen oder wurde schon benutzt.</p>"), 410)
+
+    def _form_invalid(self) -> HTMLResponse:
+        return self.page(tr("Anfrage abgelehnt"), tr("<p>Das Formular ist ungültig. Laden Sie die Seite neu.</p>"), 403)
+
+    def _request_expired(self) -> HTMLResponse:
+        return self.page(tr("Anfrage ungültig"), tr("<p>Die Anfrage ist abgelaufen. Starten Sie die Verbindung "
+                                                    "in Claude neu.</p>"), 400)
 
     def label(self, request: Request) -> str:
         return request.headers.get("user-agent", "")[:120]
@@ -271,39 +282,39 @@ class Web:
         token = request.path_params["token"]
         person = self.store.invite_person(token)
         if person is None:
-            return self.page("Einladung ungültig", "<p>Dieser Link ist abgelaufen oder wurde schon benutzt.</p>", 410)
+            return self._invite_invalid()
         return self.page(
-            "Gerät anmelden",
-            f"<p>Sie melden dieses Gerät an als <strong>{escape(person['name'])}</strong> "
-            f"({escape(person['kz'])}).</p>"
-            f'<form method="post" action="/join/{escape(quote(token))}">'
+            tr("Gerät anmelden"),
+            tr("<p>Sie melden dieses Gerät an als <strong>{name}</strong> ({kz}).</p>",
+               name=escape(person['name']), kz=escape(person['kz']))
+            + f'<form method="post" action="/join/{escape(quote(token))}">'
             f'<input type="hidden" name="csrf" value="{self.csrf("join", digest(token))}">'
-            "<button type=\"submit\">Anmelden</button></form>",
+            f'<button type="submit">{tr("Anmelden")}</button></form>',
         )
 
     async def join_post(self, request: Request) -> Response:
         token = request.path_params["token"]
         form = await request.form()
         if not self.csrf_ok(form.get("csrf"), "join", digest(token)):
-            return self.page("Anfrage abgelehnt", "<p>Das Formular ist ungültig. Laden Sie die Seite neu.</p>", 403)
+            return self._form_invalid()
         result = self.store.redeem_invite(token, self.label(request))
         if result is None:
             self.store.audit("anon", "invite.redeem", None, "rejected")
-            return self.page("Einladung ungültig", "<p>Dieser Link ist abgelaufen oder wurde schon benutzt.</p>", 410)
+            return self._invite_invalid()
         person, device_id, cookie = result
         self.store.audit(f"person:{person['id']}", "invite.redeem", f"device:{device_id}", "ok")
         from .plugin_pack import setup_prompt
         prompt = setup_prompt(self.config)
         response = self.page(
-            "Gerät angemeldet",
-            f"<p>Dieses Gerät ist jetzt angemeldet als {escape(person['name'])}.</p>"
-            "<h2>Jetzt Claude einrichten</h2>"
-            "<p>Klicken Sie auf den Knopf. Die Claude-App öffnet eine neue Sitzung mit fertigem Text. "
-            "Klicken Sie dort auf Senden. Claude erledigt den Rest. Im Browser klicken Sie am Ende noch einmal auf „Verbinden“.</p>"
-            f'<p><a class="btn" href="claude://code/new?{escape(urlencode({"q": prompt}, quote_via=quote))}">'
-            "In Claude einrichten</a></p>"
-            "<p>Ohne Claude-App oder wenn der Knopf nichts tut: Kopieren Sie diesen Text in eine neue Claude-Code-Sitzung.</p>"
-            f'<textarea readonly rows="14" style="width:100%">{escape(prompt)}</textarea>',
+            tr("Gerät angemeldet"),
+            tr("<p>Dieses Gerät ist jetzt angemeldet als {name}.</p>", name=escape(person['name']))
+            + tr("<h2>Jetzt Claude einrichten</h2>"
+                 "<p>Klicken Sie auf den Knopf. Die Claude-App öffnet eine neue Sitzung mit fertigem Text. "
+                 "Klicken Sie dort auf Senden. Claude erledigt den Rest. Im Browser klicken Sie am Ende noch einmal auf „Verbinden“.</p>")
+            + f'<p><a class="btn" href="claude://code/new?{escape(urlencode({"q": prompt}, quote_via=quote))}">'
+            + tr("In Claude einrichten") + "</a></p>"
+            + tr("<p>Ohne Claude-App oder wenn der Knopf nichts tut: Kopieren Sie diesen Text in eine neue Claude-Code-Sitzung.</p>")
+            + f'<textarea readonly rows="14" style="width:100%">{escape(prompt)}</textarea>',
         )
         self.set_device_cookie(response, cookie)
         return response
@@ -315,12 +326,12 @@ class Web:
         if device is None:
             return self.not_signed_in()
         response = self.page(
-            "Weiteres Gerät",
-            "<p>Erzeugen Sie einen Code und geben Sie ihn auf dem anderen Gerät ein. "
-            "Er gilt 10 Minuten und nur einmal.</p>"
-            '<form method="post" action="/link">'
+            tr("Weiteres Gerät"),
+            tr("<p>Erzeugen Sie einen Code und geben Sie ihn auf dem anderen Gerät ein. "
+               "Er gilt 10 Minuten und nur einmal.</p>")
+            + '<form method="post" action="/link">'
             f'<input type="hidden" name="csrf" value="{self.csrf("link", str(device["device_id"]))}">'
-            '<button type="submit">Code erzeugen</button></form>',
+            f'<button type="submit">{tr("Code erzeugen")}</button></form>',
         )
         self.set_device_cookie(response, request.cookies[DEVICE_COOKIE])  # sliding expiry
         return response
@@ -331,10 +342,10 @@ class Web:
             return self.not_signed_in()
         form = await request.form()
         if not self.csrf_ok(form.get("csrf"), "link", str(device["device_id"])):
-            return self.page("Anfrage abgelehnt", "<p>Das Formular ist ungültig. Laden Sie die Seite neu.</p>", 403)
+            return self._form_invalid()
         code = self.store.create_link_code(device["person_id"], device["device_id"])
         self.store.audit(f"person:{device['person_id']}", "linkcode.create", f"device:{device['device_id']}", "ok")
-        return self.page("Ihr Code", f"<p><strong>{code[:4]} {code[4:]}</strong></p><p>Gültig 10 Minuten.</p>")
+        return self.page(tr("Ihr Code"), f"<p><strong>{code[:4]} {code[4:]}</strong></p>" + tr("<p>Gültig 10 Minuten.</p>"))
 
     # /consent
 
@@ -348,26 +359,26 @@ class Web:
         tx = request.query_params.get("tx", "")
         row, params = self._tx_context(tx)
         if row is None:
-            return self.page("Anfrage ungültig", "<p>Die Anfrage ist abgelaufen. Starten Sie die Verbindung "
-                                                 "in Claude neu.</p>", 400)
+            return self._request_expired()
         client = await self.provider.get_client(row["client_id"])
         redirect = params["redirect_uri"]
         device = self.store.device_by_cookie(request.cookies.get(DEVICE_COOKIE))
         if device is None:
             return self._code_form(tx, request)
         brand = escape(self.config.brand_name)
-        client_name = escape((client.client_name if client and client.client_name else "Unbekannte Anwendung")[:80])
+        client_name = escape((client.client_name if client and client.client_name else tr("Unbekannte Anwendung"))[:80])
         response = self.page(
-            "Mit Claude verbinden",
-            f"<p><strong>{brand}</strong> mit Claude verbinden als <strong>{escape(device['name'])}</strong> "
-            f"({escape(device['kz'])})?</p>"
-            f"<p>Anwendung: {client_name}<br>Weiterleitung an: <strong>{escape(urlsplit(redirect).netloc)}</strong>"
-            "</p><p>Verbinden Sie nur, wenn Sie die Verbindung gerade selbst in Claude gestartet haben.</p>"
-            '<form method="post" action="/consent">'
+            tr("Mit Claude verbinden"),
+            tr("<p><strong>{brand}</strong> mit Claude verbinden als <strong>{name}</strong> ({kz})?</p>"
+               "<p>Anwendung: {client}<br>Weiterleitung an: <strong>{host}</strong>"
+               "</p><p>Verbinden Sie nur, wenn Sie die Verbindung gerade selbst in Claude gestartet haben.</p>",
+               brand=brand, name=escape(device['name']), kz=escape(device['kz']), client=client_name,
+               host=escape(urlsplit(redirect).netloc))
+            + '<form method="post" action="/consent">'
             f'<input type="hidden" name="tx" value="{escape(tx)}">'
             f'<input type="hidden" name="csrf" value="{self.csrf("consent", f"{tx}|{device["device_id"]}")}">'
-            '<button type="submit" name="action" value="allow">Verbinden</button> '
-            '<button type="submit" name="action" value="deny">Abbrechen</button></form>',
+            f'<button type="submit" name="action" value="allow">{tr("Verbinden")}</button> '
+            f'<button type="submit" name="action" value="deny">{tr("Abbrechen")}</button></form>',
             form_action=origin_of(redirect),  # the POST answers with a redirect to the client
         )
         self.set_device_cookie(response, request.cookies[DEVICE_COOKIE])
@@ -376,15 +387,15 @@ class Web:
     def _code_form(self, tx: str, request: Request, error: str = "", status: int = 200) -> Response:
         pre = request.cookies.get(PRE_COOKIE) or secrets.token_urlsafe(16)
         response = self.page(
-            "Gerät anmelden",
+            tr("Gerät anmelden"),
             (f"<p><strong>{escape(error)}</strong></p>" if error else "")
-            + "<p>Dieses Gerät ist noch nicht angemeldet. Öffnen Sie auf einem angemeldeten Gerät "
-            "die Seite <code>/link</code> und geben Sie den Code hier ein.</p>"
-            '<form method="post" action="/consent">'
+            + tr("<p>Dieses Gerät ist noch nicht angemeldet. Öffnen Sie auf einem angemeldeten Gerät "
+                 "die Seite <code>/link</code> und geben Sie den Code hier ein.</p>")
+            + '<form method="post" action="/consent">'
             f'<input type="hidden" name="tx" value="{escape(tx)}">'
             f'<input type="hidden" name="csrf" value="{self.csrf("code", f"{tx}|{pre}")}">'
-            '<label>Code <input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="9" '
-            'required></label> <button type="submit" name="action" value="code">Weiter</button></form>',
+            f'<label>Code <input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="9" '
+            f'required></label> <button type="submit" name="action" value="code">{tr("Weiter")}</button></form>',
             status,
         )
         response.set_cookie(PRE_COOKIE, pre, max_age=900, path="/consent", secure=not self.config.dev,
@@ -395,23 +406,22 @@ class Web:
         form = await request.form()
         tx, action = form.get("tx"), form.get("action")
         if not isinstance(tx, str):
-            return self.page("Anfrage ungültig", "<p>Die Anfrage ist unvollständig.</p>", 400)
+            return self.page(tr("Anfrage ungültig"), tr("<p>Die Anfrage ist unvollständig.</p>"), 400)
         row, params = self._tx_context(tx)
         if row is None:
-            return self.page("Anfrage ungültig", "<p>Die Anfrage ist abgelaufen. Starten Sie die Verbindung "
-                                                 "in Claude neu.</p>", 400)
+            return self._request_expired()
         if action == "code":
             return self._redeem_code(request, form, tx)
         if action not in ("allow", "deny"):
-            return self.page("Anfrage ungültig", "<p>Unbekannte Aktion.</p>", 400)
+            return self.page(tr("Anfrage ungültig"), tr("<p>Unbekannte Aktion.</p>"), 400)
         device = self.store.device_by_cookie(request.cookies.get(DEVICE_COOKIE))
         if device is None:
             return self.not_signed_in()
         if not self.csrf_ok(form.get("csrf"), "consent", f"{tx}|{device['device_id']}"):
             self.store.audit(f"person:{device['person_id']}", "consent", row["client_id"], "rejected:csrf")
-            return self.page("Anfrage abgelehnt", "<p>Das Formular ist ungültig. Laden Sie die Seite neu.</p>", 403)
+            return self._form_invalid()
         if self.store.consume_auth_tx(tx) is None:
-            return self.page("Anfrage ungültig", "<p>Die Anfrage wurde schon beantwortet.</p>", 400)
+            return self.page(tr("Anfrage ungültig"), tr("<p>Die Anfrage wurde schon beantwortet.</p>"), 400)
         actor = f"person:{device['person_id']}"
         if action == "deny":
             self.store.audit(actor, "consent", row["client_id"], "denied")
@@ -425,16 +435,16 @@ class Web:
     def _redeem_code(self, request: Request, form, tx: str) -> Response:
         pre = request.cookies.get(PRE_COOKIE, "")
         if not pre or not self.csrf_ok(form.get("csrf"), "code", f"{tx}|{pre}"):
-            return self._code_form(tx, request, "Das Formular ist ungültig. Bitte erneut versuchen.", 403)
+            return self._code_form(tx, request, tr("Das Formular ist ungültig. Bitte erneut versuchen."), 403)
         ip = client_ip(request.scope, self.config.trust_proxy)
         if not (self.store.hit(f"linkcode:{ip}", LINK_CODE_TRIES_PER_IP, 600)
                 and self.store.hit("linkcode:*", LINK_CODE_TRIES_GLOBAL, 600)):
-            return self.page("Zu viele Versuche", "<p>Bitte warten Sie einige Minuten.</p>", 429)
+            return self.page(tr("Zu viele Versuche"), tr("<p>Bitte warten Sie einige Minuten.</p>"), 429)
         code = form.get("code")
         result = self.store.redeem_link_code(code, self.label(request)) if isinstance(code, str) else None
         if result is None:
             self.store.audit("anon", "linkcode.redeem", None, "rejected")
-            return self._code_form(tx, request, "Der Code ist falsch oder abgelaufen.", 400)
+            return self._code_form(tx, request, tr("Der Code ist falsch oder abgelaufen."), 400)
         person, device_id, cookie = result
         self.store.audit(f"person:{person['id']}", "linkcode.redeem", f"device:{device_id}", "ok")
         response = RedirectResponse(f"/consent?tx={quote(tx)}", status_code=303)
@@ -449,12 +459,12 @@ class Web:
         if device is None:
             return self.not_signed_in()
         return self.page(
-            "Abmelden",
-            "<p>Dieses Gerät abmelden? Verbindungen zu Claude, die über dieses Gerät erteilt wurden, "
-            "enden damit ebenfalls.</p>"
-            '<form method="post" action="/logout">'
+            tr("Abmelden"),
+            tr("<p>Dieses Gerät abmelden? Verbindungen zu Claude, die über dieses Gerät erteilt wurden, "
+               "enden damit ebenfalls.</p>")
+            + '<form method="post" action="/logout">'
             f'<input type="hidden" name="csrf" value="{self.csrf("logout", str(device["device_id"]))}">'
-            '<button type="submit">Abmelden</button></form>',
+            f'<button type="submit">{tr("Abmelden")}</button></form>',
         )
 
     async def logout_post(self, request: Request) -> Response:
@@ -463,10 +473,10 @@ class Web:
             return self.not_signed_in()
         form = await request.form()
         if not self.csrf_ok(form.get("csrf"), "logout", str(device["device_id"])):
-            return self.page("Anfrage abgelehnt", "<p>Das Formular ist ungültig. Laden Sie die Seite neu.</p>", 403)
+            return self._form_invalid()
         self.store.revoke_device(device["device_id"])
         self.store.audit(f"person:{device['person_id']}", "device.logout", f"device:{device['device_id']}", "ok")
-        response = self.page("Abgemeldet", "<p>Dieses Gerät ist abgemeldet.</p>")
+        response = self.page(tr("Abgemeldet"), tr("<p>Dieses Gerät ist abgemeldet.</p>"))
         response.delete_cookie(DEVICE_COOKIE, path="/", secure=not self.config.dev, httponly=True, samesite="lax")
         return response
 

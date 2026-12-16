@@ -14,6 +14,11 @@ TASK_DONE = re.compile(r"^\s*- \[[xX]\] (.+)$")
 TASK_OPEN = re.compile(r"^\s*- \[ \] (.+)$")
 DECISION = re.compile(r"^\s*- (\d{4}-\d{2}-\d{2}):\s*(.+)$")
 MAX_TRIES = 3
+# Hint lines of the project template, German and English; the clean-up removes them from a new project.
+TEMPLATE_HINTS = re.compile(r"^(Ein bis drei Sätze\.|Datum, was gilt jetzt\.|- \[ \] Nächster Schritt|"  # i18n: ok
+                            r"- \d{4}-\d{2}-\d{2}: Entscheidung, Grund\.|"
+                            r"One to three sentences\.|Date, what applies now\.|- \[ \] Next step|"
+                            r"- \d{4}-\d{2}-\d{2}: Decision, reason\.)\n", re.M)
 
 
 class GitError(Exception):
@@ -147,7 +152,7 @@ class Repo:
             elif z.startswith("+++ "):
                 st["file"] = z[6:] if z.startswith("+++ b/") else None
                 if st["file"] and PATH_RE.match(st["file"]) and st["new"]:
-                    add("project_new", "Projekt angelegt")
+                    add("project_new", tr("Projekt angelegt"))
             elif z.startswith("+") and not z.startswith("+++"):
                 st["plus"].append(z[1:])
             elif z.startswith("-") and not z.startswith("---"):
@@ -259,7 +264,7 @@ class Repo:
             return {"ok": False, "error": "bad_event_id"}
         title = _short(re.sub(r"[\r\n]", " ", title or ""), 80).replace(":", " -") or slug
         rel = Path("projekte") / folder / slug / "roadmap.md"
-        msg = f"dispatchd: {_short(kz, 8)} neues Projekt {slug}\n\nDispatchd-Event: {event_id}\n"
+        msg = f"dispatchd: {_short(kz, 8)} " + tr("neues Projekt {slug}", slug=slug) + f"\n\nDispatchd-Event: {event_id}\n"
 
         def build():
             if self._seen(event_id):
@@ -274,9 +279,8 @@ class Repo:
                 text = re.sub(r"^(mitglieder|members):.*$", rf"\1: [{kz}]", text, count=1, flags=re.M)
                 if ai_act:  # aus den Startfragen; Werte prüft service._ai_act
                     text = re.sub(r"^ai-act:.*$", f"ai-act: {ai_act}", text, count=1, flags=re.M)
-                text = re.sub(r"^(Ein bis drei Sätze\.|Datum, was gilt jetzt\.|- \[ \] Nächster Schritt|"
-                              r"- \d{4}-\d{2}-\d{2}: Entscheidung, Grund\.)\n", "", text, flags=re.M)
-                text = re.sub(r"^- " + re.escape(today) + r": Entscheidung, Grund\.\n?", "", text, flags=re.M)
+                text = TEMPLATE_HINTS.sub("", text)
+                text = re.sub(r"^- " + re.escape(today) + r": (?:Entscheidung|Decision), (?:Grund|reason)\.\n?", "", text, flags=re.M)
             else:
                 text = (f"---\n{roadmap.field('projekt')}: {title}\n{roadmap.field('mitglieder')}: [{kz}]\n"
                         f"status: {tr('aktiv')}\n{roadmap.field('angelegt')}: {today}\n"

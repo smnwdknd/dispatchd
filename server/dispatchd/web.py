@@ -18,6 +18,7 @@ from starlette.responses import JSONResponse, Response
 from dispatchd import i18n, plugin_pack
 from dispatchd.auth import DEVICE_COOKIE, Web
 from dispatchd.config import Config
+from dispatchd.i18n import tr
 from dispatchd.service import Caller, Refused, Service
 from dispatchd.store import Store
 
@@ -150,7 +151,7 @@ class Dashboard:
 
         def work() -> dict[str, Any]:
             if action == "prompt":
-                return {"ok": True, "message": "Auftrag für Claude erstellt.",
+                return {"ok": True, "message": tr("Auftrag für Claude erstellt."),
                         "prompt": self.service.task_prompt(caller, key, ref)}
             msg, new_ref = self.service.task_action(caller, key, ref, action, d.get("value", ""))
             out: dict[str, Any] = {"ok": True, "message": msg}
