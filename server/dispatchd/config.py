@@ -82,6 +82,8 @@ class Config:
         presence = env.get("DISPATCHD_PRESENCE", "private")
         if presence not in ("private", "team"):
             raise ValueError("DISPATCHD_PRESENCE must be 'private' or 'team'")
+        if env.get("DISPATCHD_LANG", "de") not in ("de", "en"):
+            raise ValueError("DISPATCHD_LANG must be 'de' or 'en'")
         return cls(
             base_url=f"{parts.scheme}://{parts.netloc}",
             data=Path(env.get("DISPATCHD_DATA", "./data")).resolve(),

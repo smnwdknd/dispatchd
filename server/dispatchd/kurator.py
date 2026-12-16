@@ -5,6 +5,7 @@ import subprocess
 from pathlib import Path
 
 from . import roadmap
+from .i18n import tr
 
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*$")
 EVENT = re.compile(r"^[A-Za-z0-9_.:-]{1,80}$")
@@ -269,17 +270,18 @@ class Repo:
             tpl = self.path / "projekte" / "_vorlage" / "roadmap.md"
             if tpl.is_file():
                 text = tpl.read_text(encoding="utf-8")
-                text = text.replace("<Name>", title).replace("JJJJ-MM-TT", today)
-                text = re.sub(r"^mitglieder:.*$", f"mitglieder: [{kz}]", text, count=1, flags=re.M)
+                text = text.replace("<Name>", title).replace("JJJJ-MM-TT", today).replace("YYYY-MM-DD", today)
+                text = re.sub(r"^(mitglieder|members):.*$", rf"\1: [{kz}]", text, count=1, flags=re.M)
                 if ai_act:  # aus den Startfragen; Werte prüft service._ai_act
                     text = re.sub(r"^ai-act:.*$", f"ai-act: {ai_act}", text, count=1, flags=re.M)
                 text = re.sub(r"^(Ein bis drei Sätze\.|Datum, was gilt jetzt\.|- \[ \] Nächster Schritt|"
                               r"- \d{4}-\d{2}-\d{2}: Entscheidung, Grund\.)\n", "", text, flags=re.M)
                 text = re.sub(r"^- " + re.escape(today) + r": Entscheidung, Grund\.\n?", "", text, flags=re.M)
             else:
-                text = (f"---\nprojekt: {title}\nmitglieder: [{kz}]\nstatus: aktiv\nangelegt: {today}\n"
+                text = (f"---\n{roadmap.field('projekt')}: {title}\n{roadmap.field('mitglieder')}: [{kz}]\n"
+                        f"status: {tr('aktiv')}\n{roadmap.field('angelegt')}: {today}\n"
                         + (f"ai-act: {ai_act}\n" if ai_act else "") + "---\n\n"
-                        f"# {title}\n\n## Ziel\n\n## Stand\n\n## Offen\n\n## Entscheidungen\n")
+                        f"# {title}\n\n" + "\n".join(f"## {tr(s)}\n" for s in ("Ziel", "Stand", "Offen", "Entscheidungen")))
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(text.encode("utf-8"))
             return {"ok": True, "key": f"{folder}/{slug}"}

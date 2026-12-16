@@ -1,0 +1,18 @@
+{
+  "Stand": "Status",
+  "Offen": "Open",
+  "Entscheidungen": "Decisions",
+  "Ziel": "Goal",
+  "Abgrenzung": "Out of scope",
+  "aktiv": "active",
+  "läuft": "in progress",
+  "von {who}": "by {who}",
+  "bis {date}": "due {date}",
+  "per Claude": "via Claude",
+  "per Hand": "by hand",
+  "Verworfen: „{text}“": "Dropped: “{text}”",
+  "Grund: {why}": "Reason: {why}",
+  "Fertig, wenn: {text}": "Done when: {text}",
+  "Plan freigegeben (Konzept D{draft}).": "Plan released (draft D{draft}).",
+  "Plan freigegeben von {owner} nach Durchsicht im Team (Konzept D{draft}).": "Plan released by {owner} after team review (draft D{draft})."
+}

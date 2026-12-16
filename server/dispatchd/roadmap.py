@@ -4,12 +4,28 @@ import re
 import secrets
 import string
 
+from dispatchd.i18n import lang, tr
+
 DATE = r"\d{4}-\d{2}-\d{2}"
 TASK = re.compile(r"^(\s*)- \[( |x|X)\] (.*?)(?: \^(t-[a-z0-9]{5}))?\s*$")
 DECISION = re.compile(rf"^\s*- ({DATE}):\s*(.+?)\s*$")
 META_TAIL = re.compile(r"^(.*?)\s*\(([^()]*)\)$")
 DISPATCHD_MARK = "<!-- dispatchd -->"
-SECTIONS = {"stand": "Stand", "offen": "Offen", "entscheidungen": "Entscheidungen"}
+SECTIONS = {"stand": "Stand", "offen": "Offen", "entscheidungen": "Entscheidungen"}  # i18n: ok
+# English instances also read and write English roadmaps. Inside the program the German names stay the keys.
+EN_SECTIONS = {"status": "stand", "state": "stand", "open": "offen", "tasks": "aufgaben", "phases": "phasen",  # i18n: ok
+               "decisions": "entscheidungen", "goal": "ziel"}  # i18n: ok
+EN_FIELDS = {"project": "projekt", "members": "mitglieder", "owner": "verantwortlich", "created": "angelegt"}  # i18n: ok
+EN_STATUS = {"active": "aktiv", "paused": "pausiert", "done": "fertig"}
+
+
+def english() -> bool:
+    return lang() == "en"
+
+
+def field(de: str) -> str:
+    """Name of a header field in the language of this instance."""
+    return next((en for en, d in EN_FIELDS.items() if d == de), de) if english() else de
 
 
 def new_id(existing: set[str]) -> str:
@@ -40,15 +56,17 @@ def _split_meta(text: str):
     for part in (p.strip() for p in m.group(2).split(",")):
         if (x := re.fullmatch(r"@(\S+)", part)):
             found["assignee"] = x.group(1)
-        elif (x := re.fullmatch(r"von (\S+)", part)):
+        elif part != "by hand" and (x := re.fullmatch(r"(?:von|by) (\S+)" if english() else r"von (\S+)", part)):  # i18n: ok
             found["by"] = x.group(1)
         elif part in ("per Claude", "per Hand"):  # Weg: aus einem Claude-Bericht oder von Hand eingegeben
             found["via"] = part[4:].lower()
-        elif (x := re.fullmatch(rf"bis ({DATE})", part)):
+        elif english() and part in ("via Claude", "by hand"):
+            found["via"] = part[4:].lower() if part[0] == "v" else "hand"
+        elif (x := re.fullmatch(rf"(?:bis|due) ({DATE})" if english() else rf"bis ({DATE})", part)):  # i18n: ok
             found["due"] = x.group(1)
         elif re.fullmatch(DATE, part):
             found["date"] = part
-        elif part == "läuft":
+        elif part == "läuft" or (english() and part == "in progress"):  # i18n: ok
             found["doing"] = True
         else:
             return text, out
@@ -68,6 +86,10 @@ def _sections(lines: list[str]) -> dict[str, tuple[int, int]]:
         out[name] = (i, nxt)
     for name in list(out):  # „Stand — was passiert ist“ zählt als „stand“; ein exakter Name gewinnt
         out.setdefault(re.split(r"[\s—–:(,-]+", name)[0], out[name])
+    if english():
+        for en, de in EN_SECTIONS.items():
+            if en in out:
+                out.setdefault(de, out[en])
     return out
 
 
@@ -81,7 +103,7 @@ def norm_path(p: str) -> str:
     return re.sub(r"(/\.)?/*$", "", p)
 
 
-HOME_DECL = re.compile(r"(?i)\b(master|repo|code|arbeitskopie|lokal[^:`]{0,20}|projekt)\s*:")
+HOME_DECL = re.compile(r"(?i)\b(master|repo|code|arbeitskopie|lokal[^:`]{0,20}|projekt)\s*:")  # i18n: ok
 
 
 def path_hints(text: str) -> set[str]:
@@ -109,6 +131,11 @@ def parse(text: str) -> dict:
             if ":" in z and not z.lstrip().startswith("#"):
                 k, v = z.split(":", 1)
                 fm[k.strip()] = v.strip()
+    if english():
+        for en, de in EN_FIELDS.items():
+            if en in fm:
+                fm.setdefault(de, fm[en])
+        fm["status"] = EN_STATUS.get(str(fm.get("status", "")).lower(), fm.get("status", ""))
     fm["mitglieder"] = [s.strip() for s in str(fm.get("mitglieder", "")).strip("[]").split(",") if s.strip()]
     lines = rest.split("\n")
     title = next((l[2:].strip() for l in lines if l.startswith("# ")), "")
@@ -127,7 +154,8 @@ def parse(text: str) -> dict:
     tasks, phase, in_open = [], None, False
     for l in lines:
         if l.startswith("## ") or l.startswith("# "):
-            phase, in_open = None, l.startswith("## ") and l[3:].strip().lower().startswith(("offen", "aufgaben", "vorgehen", "phasen", "plan"))
+            phase, in_open = None, l.startswith("## ") and l[3:].strip().lower().startswith(
+                ("offen", "aufgaben", "vorgehen", "phasen", "plan") + (("open", "tasks", "phases") if english() else ()))  # i18n: ok
         elif l.startswith("### "):  # Phase: Unterüberschrift über Aufgaben, nur unter „Offen“, „Vorgehen“ o. ä.
             name = l[4:].strip()  # beginnt sie mit einem Datum, ist es ein Protokolleintrag, keine Phase
             phase = None if not in_open or re.match(r"\**\d{4}-\d\d-\d\d|\**\d{1,2}\.\d{1,2}\.", name) \
@@ -144,7 +172,7 @@ def parse(text: str) -> dict:
     decisions.sort(key=lambda d: d["date"], reverse=True)
     return {
         "frontmatter": fm, "title": title, "goal": para("ziel", "zielbild") or next(  # sonst eine Zeile „Ziel: …“, oft direkt unter dem Titel
-            (_short(m.group(1)) for l in lines if (m := re.match(r"^\**Ziel\**\s*[:—–-]\s*\**\s*(.+)", l))), ""),
+            (_short(m.group(1)) for l in lines if (m := re.match((r"^\**(?:Ziel|Goal)" if english() else r"^\**Ziel") + r"\**\s*[:—–-]\s*\**\s*(.+)", l))), ""),
         "stand": para("stand"),
         "tasks": tasks, "decisions": decisions,
         "open_n": sum(not t["done"] for t in tasks), "done_n": sum(t["done"] for t in tasks),
@@ -181,13 +209,13 @@ def _with_meta(text: str, meta: dict) -> str:
     if meta.get("assignee"):
         parts.append("@" + meta["assignee"])
     if meta.get("by"):
-        parts.append("von " + meta["by"])
+        parts.append(tr("von {who}", who=meta["by"]))
     if meta.get("via") in ("claude", "hand"):
-        parts.append("per " + meta["via"].capitalize())
+        parts.append(tr("per " + meta["via"].capitalize()))
     if meta.get("due"):
-        parts.append("bis " + meta["due"])
+        parts.append(tr("bis {date}", date=meta["due"]))
     if meta.get("doing"):
-        parts.append("läuft")
+        parts.append(tr("läuft"))
     if meta.get("date"):
         parts.append(meta["date"])
     return text + (f" ({', '.join(parts)})" if parts else "")
@@ -226,7 +254,7 @@ def apply(text: str, ops: list[dict], today: str) -> tuple[str, list[dict]]:
         if name in need and name not in _sections(lines):
             if lines and lines[-1].strip():
                 lines.append("")
-            lines.append("## " + SECTIONS[name])
+            lines.append("## " + tr(SECTIONS[name]))
 
     results = []
     for op, txt in plan:
@@ -241,7 +269,7 @@ def apply(text: str, ops: list[dict], today: str) -> tuple[str, list[dict]]:
             ab = sec.get("ziel") or sec.get("zielbild")
             if ab is None:
                 h1 = next((i for i, l in enumerate(lines) if l.startswith("# ")), -1)
-                lines[h1 + 1:h1 + 1] = ["", "## Ziel", txt]
+                lines[h1 + 1:h1 + 1] = ["", "## " + tr("Ziel"), txt]
             else:
                 lines[ab[0] + 1:ab[1]] = [txt, ""]
         elif kind == "discard":  # Zeile fällt weg, die Entscheidung mit Grund bleibt
@@ -252,7 +280,8 @@ def apply(text: str, ops: list[dict], today: str) -> tuple[str, list[dict]]:
                 gone = _split_meta(TASK.match(lines[idx]).group(3))[0].strip()
                 del lines[idx]
                 why = _clean(op.get("reason"))
-                _insert_at_end(lines, "entscheidungen", f"- {today}: Verworfen: „{gone}“" + (f". Grund: {why}" if why else ""))
+                _insert_at_end(lines, "entscheidungen", f"- {today}: " + tr("Verworfen: „{text}“", text=gone)
+                                + (". " + tr("Grund: {why}", why=why) if why else ""))
         elif kind in ("done", "reopen", "update", "retext"):
             ref = str(op["id"])
             idx = _find(lines, ref)
@@ -294,11 +323,11 @@ def apply(text: str, ops: list[dict], today: str) -> tuple[str, list[dict]]:
                 if (a := _clean(op.get("assignee"))):
                     meta.append("@" + a.lstrip("@"))
                 if (b := _clean(op.get("by"))):
-                    meta.append("von " + b)
+                    meta.append(tr("von {who}", who=b))
                 if op.get("via") in ("claude", "hand"):
-                    meta.append("per " + op["via"].capitalize())
+                    meta.append(tr("per " + op["via"].capitalize()))
                 if (d := _clean(op.get("due"))):
-                    meta.append("bis " + d)
+                    meta.append(tr("bis {date}", date=d))
                 if meta:
                     meta.append(today)
                 row = f"- [ ] {txt}" + (f" ({', '.join(meta)})" if meta else "") + f" ^{i}"
@@ -323,7 +352,8 @@ def apply(text: str, ops: list[dict], today: str) -> tuple[str, list[dict]]:
     return out, results
 
 
-PLACEHOLDERS = {"nächster schritt", "ein bis drei sätze.", "datum, was gilt jetzt."}  # aus projekte/_vorlage
+PLACEHOLDERS = {"nächster schritt", "ein bis drei sätze.", "datum, was gilt jetzt.",  # i18n: ok
+                "next step", "one to three sentences.", "date, what is true now."}  # aus projekte/_vorlage
 
 
 def blank(d: dict) -> bool:
@@ -342,31 +372,33 @@ def render_plan(plan: dict, today: str, old: str = "") -> tuple[str, list[dict]]
     phases [{name, steps [{text, done_when, who}]}]. who ist nur gesetzt, wenn es die verantwortliche Person ist;
     alle anderen bekommen einen Vorschlag. Rückgabe: Text und je Schritt {ref, text, done_when, who}.
     Weitere Kopfzeilen einer alten Roadmap (firma, ai-act, repo) bleiben erhalten."""
-    ours = {"projekt", "mitglieder", "verantwortlich", "status", "angelegt"}
+    ours = {"projekt", "mitglieder", "verantwortlich", "status", "angelegt"} | (set(EN_FIELDS) if english() else set())
     keep = []
     if old.startswith("---\n") and (end := old.find("\n---", 4)) > 0:
         keep = [l for l in old[4:end].splitlines() if l.split(":", 1)[0].strip() not in ours and l.strip()]
     ids: set[str] = set()
     title = _clean(plan["title"]).replace(":", " -")  # wie create_project: ein Doppelpunkt bricht den Kopf
-    head = (["---", f"projekt: {title}", f"mitglieder: [{', '.join(plan['members'])}]",
-             f"verantwortlich: {plan['owner']}", "status: aktiv", f"angelegt: {today}"] + keep
+    head = (["---", f"{field('projekt')}: {title}", f"{field('mitglieder')}: [{', '.join(plan['members'])}]",
+             f"{field('verantwortlich')}: {plan['owner']}", "status: " + tr("aktiv"), f"{field('angelegt')}: {today}"] + keep
             + ([f"ai-act: {plan['ai_act']}"] if plan.get("ai_act") and not any(l.startswith("ai-act:") for l in keep)
                else []) + ["---", ""])
-    body = [f"# {title}", "", "## Ziel", _clean(plan["goal"]), ""]
+    body = [f"# {title}", "", "## " + tr("Ziel"), _clean(plan["goal"]), ""]
     if _clean(plan.get("scope")):
-        body += ["## Abgrenzung", _clean(plan["scope"]), ""]
-    body += ["## Stand", f"{today}: Plan freigegeben (Konzept D{plan['draft']}).", "", "## Offen"]
+        body += ["## " + tr("Abgrenzung"), _clean(plan["scope"]), ""]
+    body += ["## " + tr("Stand"), f"{today}: " + tr("Plan freigegeben (Konzept D{draft}).", draft=plan["draft"]), "",
+             "## " + tr("Offen")]
     steps = []
     for ph in plan["phases"]:
         body += ["", f"### {_clean(ph['name'])}"]
         for st in ph["steps"]:
             ref = new_id(ids)
             ids.add(ref)
-            text = _clean(st["text"]) + (f" Fertig, wenn: {_clean(st['done_when'])}" if _clean(st.get("done_when")) else "")
+            text = _clean(st["text"]) + (" " + tr("Fertig, wenn: {text}", text=_clean(st["done_when"])) if _clean(st.get("done_when")) else "")
             meta = {"assignee": st.get("who") or None, "by": plan["author"], "via": "claude", "date": today}
             body.append(f"- [ ] {_with_meta(text, meta)} ^{ref}")
             steps.append({"ref": ref, "text": _clean(st["text"]), "done_when": _clean(st.get("done_when")),
                           "who": st.get("who"), "want": st.get("want")})
-    body += ["", "## Entscheidungen",
-             f"- {today}: Plan freigegeben von {plan['owner']} nach Durchsicht im Team (Konzept D{plan['draft']}).", ""]
+    body += ["", "## " + tr("Entscheidungen"),
+             f"- {today}: " + tr("Plan freigegeben von {owner} nach Durchsicht im Team (Konzept D{draft}).",
+                                owner=plan["owner"], draft=plan["draft"]), ""]
     return "\n".join(head + body), steps

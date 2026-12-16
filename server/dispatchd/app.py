@@ -12,6 +12,7 @@ from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from dispatchd import i18n
 from dispatchd.auth import SCOPE, AgentAlias, DispatchdAccessToken, EdgeMiddleware, OAuthProvider, Web
 from dispatchd.config import Config
 from dispatchd.service import Caller
@@ -33,6 +34,7 @@ def current_person(ctx: Context) -> Caller:
 
 def build_app(config: Config | None = None) -> Starlette:
     config = config or Config.from_env()
+    i18n.use(config.lang)
     config.data.mkdir(parents=True, exist_ok=True)
     store = Store(config.db_path)
     provider = OAuthProvider(store, config)

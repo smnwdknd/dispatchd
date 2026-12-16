@@ -15,7 +15,7 @@ from mcp.server.mcpserver import MCPServer
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from dispatchd import plugin_pack
+from dispatchd import i18n, plugin_pack
 from dispatchd.auth import DEVICE_COOKIE, Web
 from dispatchd.config import Config
 from dispatchd.service import Caller, Refused, Service
@@ -68,7 +68,7 @@ class Dashboard:
     async def index(self, request: Request) -> Response:
         if self._caller(request) is None:
             return self.web.not_signed_in()
-        html = (STATIC / "index.html").read_text(encoding="utf-8").replace("{{BRAND}}", self.config.brand_name)
+        html = i18n.index_html(self.config.brand_name)
         return Response(html, media_type="text/html; charset=utf-8", headers={"Content-Security-Policy": CSP_APP})
 
     async def static(self, request: Request) -> Response:
